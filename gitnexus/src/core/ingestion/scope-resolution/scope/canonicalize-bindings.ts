@@ -61,6 +61,10 @@ export function canonicalizeBindings(
             ? { directCalleeName: canonicalName(site.directCalleeName) }
             : {}),
         };
+      case 'return':
+        return { ...site, source: operand(site.source) };
+      case 'result':
+        return { ...site, callee: operand(site.callee) };
       case 'invoke':
         return {
           ...site,

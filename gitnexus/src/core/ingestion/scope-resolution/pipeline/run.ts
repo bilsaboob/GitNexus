@@ -35,6 +35,7 @@ import type {
 import type { TypeRef } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { GraphReferenceIntegrityError } from '../../../graph/relationship-integrity.js';
+import { appendFrameworkFacts } from '../../../graph/framework-evidence.js';
 import { generateId } from '../../../../lib/utils.js';
 import { lookupOwnedMembersByOwner } from '../../model/owned-members-lookup.js';
 import type { MutableSemanticModel, SemanticModel } from '../../model/semantic-model.js';
@@ -896,6 +897,7 @@ export function runScopeResolution(
 
   // ── Phase 1: extract each file → ParsedFile ────────────────────────────
   const parsedFiles: ParsedFile[] = [];
+  const parsedByPath = provider.resolvedFileProperties ? new Map<string, ParsedFile>() : undefined;
   const scopeExtractionFailedPaths: string[] = [];
   let filesSkipped = 0;
   const treeCache = input.treeCache;
@@ -976,7 +978,13 @@ export function runScopeResolution(
       provider.applyCaptureSideChannel(parsed);
     }
     provider.populateOwners(parsed);
+    const fileProperties = provider.fileProperties?.(parsed);
+    if (fileProperties !== undefined) {
+      const fileNode = graph.getNode(generateId('File', parsed.filePath));
+      if (fileNode) Object.assign(fileNode.properties, fileProperties);
+    }
     parsedFiles.push(parsed);
+    parsedByPath?.set(parsed.filePath, parsed);
     if ((fileIdx + 1) % progressInterval === 0 || fileIdx === files.length - 1) {
       input.onProgress?.('extracting', fileIdx + 1, files.length);
       logHeapProbe(
@@ -1465,6 +1473,39 @@ export function runScopeResolution(
   // a function IS local, which the chain walk gets right for free.
   const functionLocalValueDefIds = new Set<string>();
   for (const parsed of parsedFiles) {
+    if (provider.resolvedFileProperties) {
+      try {
+        const properties = provider.resolvedFileProperties(
+          parsed,
+          indexes,
+          postHeritageNodeLookup,
+          {
+            getParsedFile: (filePath) => parsedByPath?.get(filePath),
+            resolveImportTarget: (targetRaw, fromFile) => {
+              const target = provider.resolveImportTarget(
+                targetRaw,
+                fromFile,
+                allFilePaths,
+                resolutionConfig,
+              );
+              return typeof target === 'string' ? target : target?.length === 1 ? target[0] : null;
+            },
+          },
+        );
+        const node = properties && graph.getNode(generateId('File', parsed.filePath));
+        if (node) Object.assign(node.properties, properties);
+      } catch {
+        appendFrameworkFacts(graph, parsed.filePath, [], {
+          diagnostics: [
+            {
+              code: 'workspace-annotation-failed',
+              count: 1,
+              detail: 'Existing file evidence and ordinary resolution were retained.',
+            },
+          ],
+        });
+      }
+    }
     const scopeById = new Map(parsed.scopes.map((sc) => [sc.id, sc]));
     for (const scope of parsed.scopes) {
       let cursor: typeof scope | undefined = scope;
@@ -1488,6 +1529,8 @@ export function runScopeResolution(
   }
 
   probeEmit('locals-end', `localValues=${functionLocalValueDefIds.size}`);
+  provider.releaseResolvedFileProperties?.(indexes);
+  parsedByPath?.clear();
   // ── Out-of-core scope seal boundary ─────────────────────────────────────
   // Drop resident scope payloads only after all emitters can read their shards.
   let emitParsedFiles: readonly ParsedFile[] = parsedFiles;
@@ -1524,20 +1567,15 @@ export function runScopeResolution(
     'indirect-collection-end',
     `deferred=${deferredIndirectSites.size} signatures=${deferredIndirectCollection.callSignaturesBySite.size}`,
   );
-  const callableArgumentSites = new Set<string>();
+  const callableArgumentSites =
+    input.pdg !== true &&
+    (deferredIndirectSites.size > 0 || deferredIndirectCollection.hasSupplementalInvokes)
+      ? deferredIndirectCollection.argumentSites
+      : new Set<string>();
   const callResultAssignmentSites = new Set<string>();
   for (const parsed of emitParsedFiles) {
     for (const site of parsed.callResultAssignmentSites ?? []) {
       callResultAssignmentSites.add(callableFlowSiteKey(parsed.filePath, site.callSite));
-    }
-  }
-  if (input.pdg !== true && deferredIndirectSites.size > 0) {
-    for (const parsed of emitParsedFiles) {
-      for (const site of parsed.callableFlowSites ?? []) {
-        if (site.kind === 'argument') {
-          callableArgumentSites.add(callableFlowSiteKey(parsed.filePath, site.callSite));
-        }
-      }
     }
   }
   // Resolved-callee-id accumulator (#2227 U2 + callable-value-flow). Created
@@ -1547,6 +1585,7 @@ export function runScopeResolution(
   const calleeIdAccumulator: CalleeIdAccumulator | undefined =
     input.pdg === true ||
     deferredIndirectSites.size > 0 ||
+    deferredIndirectCollection.hasSupplementalInvokes ||
     callResultAssignmentSites.size > 0 ||
     provider.receiverCallSite !== undefined
       ? createCalleeIdAccumulator(
@@ -1881,6 +1920,7 @@ export function runScopeResolution(
   // wrapper calls must populate the callee accumulator before actual→formal
   // propagation. `graph.addRelationship` remains first-write-wins, so precise
   // edges already emitted for a site retain ownership.
+  const supplementalCalleeIds: Parameters<CalleeIdAccumulator['add']>[] = [];
   const propertyDispatch = callableFlowOnly
     ? {
         usesEmitted: 0,
@@ -1906,6 +1946,18 @@ export function runScopeResolution(
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
         },
         recordSourceBinding,
+        {
+          provider,
+          index: workspaceIndex,
+          calleeIdSink:
+            input.pdg === true
+              ? {
+                  add: (...entry) => {
+                    supplementalCalleeIds.push(entry);
+                  },
+                }
+              : undefined,
+        },
       );
   if (propertyDispatch.skippedKeys > 0) {
     // Never drop dispatch coverage silently: a hook table larger than the
@@ -1944,14 +1996,36 @@ export function runScopeResolution(
           qualifiedTypeLookupSpelling: provider.qualifiedTypeLookupSpelling,
           isNamespaceMemberVisible: provider.isNamespaceMemberVisible,
           deferredIndirectSites,
+          supplementalIndirectSites: deferredIndirectCollection.supplementalSites,
+          isSupplementalTarget: provider.createSupplementalTargetClassifier?.(
+            indexes,
+            postHeritageNodeLookup,
+          ),
           callSignaturesBySite: deferredIndirectCollection.callSignaturesBySite,
-          onWarn: (warning) =>
+          onWarn: (warning) => {
             logger.warn(
               warning,
               'callable-value-flow: candidate set exceeded the cap; no partial CALLS emitted',
-            ),
+            );
+            if ('filePath' in warning && typeof warning.filePath === 'string') {
+              appendFrameworkFacts(graph, warning.filePath, [], {
+                diagnostics: [
+                  {
+                    code: warning.context.startsWith('supplemental')
+                      ? 'supplemental-callable-flow-budget'
+                      : 'callable-flow-budget',
+                    count: Math.max(1, warning.candidateCount - warning.cap),
+                    detail: `${warning.context}; observed candidates=${warning.candidateCount}, cap=${warning.cap}.`,
+                  },
+                ],
+              });
+            }
+          },
         });
   probeEmit('callable-flow-end', `iterations=${callableValueFlow.iterations}`);
+  // Preserve legacy callable-flow budgets. Supplemental targets remain in CALLS
+  // and evidence, and join CFG only after the legacy propagation has completed.
+  for (const entry of supplementalCalleeIds) calleeIdAccumulator?.add(...entry);
   const onDemandImportTargets = provider.onDemandImportTargets;
   const importSources =
     onDemandImportTargets === undefined

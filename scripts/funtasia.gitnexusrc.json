@@ -1,0 +1,7 @@
+{
+  "indexOnly": true,
+  "skipSkills": true,
+  "embeddings": false,
+  "dropEmbeddings": false,
+  "pdg": false
+}

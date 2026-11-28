@@ -82,6 +82,24 @@ describe('computeFileRowDigests', () => {
     expect(twice.get('A.java')).not.toBe(once.get('A.java'));
   });
 
+  it('tracks File framework evidence changes and removal without changing other file digests', () => {
+    const file = node('File:app.tsx', 'app.tsx', 'File');
+    const unchanged = node('File:other.ts', 'other.ts', 'File');
+    const withEvidence = (frameworkEvidence: string | undefined) =>
+      digests([{ ...file, properties: { ...file.properties, frameworkEvidence } }, unchanged], []);
+    const before = withEvidence('{"version":1,"facts":[{"kind":"cleanup"}]}');
+    for (const value of ['{"version":1,"facts":[]}', '', undefined]) {
+      const after = withEvidence(value);
+      expect(after.get('app.tsx')).not.toBe(before.get('app.tsx'));
+      expect(after.get('other.ts')).toBe(before.get('other.ts'));
+      const previous = Object.fromEntries(before);
+      expect(nextFileRowDigests(previous, after, new Set())).toEqual(previous);
+      expect(nextFileRowDigests(previous, after, new Set(['app.tsx']))['app.tsx']).toBe(
+        after.get('app.tsx'),
+      );
+    }
+  });
+
   it('leaves graph-wide rows out, because every run rewrites them anyway', () => {
     const plain = digests(nodes, [edge('a', 'b')]);
     const withDerived = digests(

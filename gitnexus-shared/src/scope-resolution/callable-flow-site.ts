@@ -23,14 +23,15 @@ export interface CallableFlowOperand {
   readonly addressOf: boolean;
   /**
    * Provider-normalized expression role. `binding` is the conservative
-   * default; the other variants prove the occurrence denotes a callable
-   * designator rather than a value produced by an expression.
+   * default. Designators name callables; `call-result` instead names the value
+   * produced by the exact call at `atRange`, never its callee's binding.
    */
   readonly expressionKind?:
     | 'binding'
     | 'callable-designator'
     | 'bound-member'
-    | 'anonymous-callable';
+    | 'anonymous-callable'
+    | 'call-result';
   /** Qualified spelling retained for receiver/member-aware lookup. */
   readonly qualifiedName?: string;
 }
@@ -110,11 +111,29 @@ export interface CallableFlowFormalSite {
 /** Maps one real call-site argument position to its source operand. */
 export interface CallableFlowArgumentSite {
   readonly kind: 'argument';
+  /** The call is newly supported syntax; argument routing is additive only. */
+  readonly supplemental?: boolean;
   readonly callSite: Range;
   readonly parameterIndex: number;
   readonly source: CallableFlowOperand;
   /** Direct callee spelling used when an earlier resolver already emitted the edge. */
   readonly directCalleeName?: string;
+}
+
+/** A value returned by an existing callable definition, never an invocation. */
+export interface CallableFlowReturnSite {
+  readonly kind: 'return';
+  readonly ownerName: string;
+  readonly ownerRange: Range;
+  readonly source: CallableFlowOperand;
+}
+
+/** The result cell of one exact call, separate from the callable it invokes. */
+export interface CallableFlowResultSite {
+  readonly kind: 'result';
+  readonly callSite: Range;
+  readonly callee: CallableFlowOperand;
+  readonly arity?: number;
 }
 
 export type CallableFlowInvocationKind = 'indirect' | 'member-pointer' | 'callable-object';
@@ -139,4 +158,6 @@ export type CallableFlowSite =
   | CallableFlowLoadSite
   | CallableFlowFormalSite
   | CallableFlowArgumentSite
+  | CallableFlowReturnSite
+  | CallableFlowResultSite
   | CallableFlowInvokeSite;

@@ -7,11 +7,13 @@ export interface PublishedExport {
   readonly via: readonly string[];
   readonly typeOnly?: true;
   readonly namespaceTargetFile?: string;
+  readonly supplemental?: true;
 }
 
 interface AmbiguousExport {
   readonly candidates: readonly [string, string];
   readonly typeOnly?: true;
+  readonly supplemental?: true;
 }
 
 type ExportState = PublishedExport | AmbiguousExport;
@@ -39,6 +41,7 @@ interface Forwarding {
   readonly file: string;
   readonly exported?: string;
   readonly typeOnly?: true;
+  readonly supplemental?: true;
 }
 
 const EMPTY_VIA: readonly string[] = Object.freeze([]);
@@ -81,7 +84,7 @@ function merge(previous: ExportState | undefined, next: ExportState): ExportStat
     !('candidates' in next) &&
     identity(previous) === identity(next)
   )
-    return previous;
+    return previous.supplemental && !next.supplemental ? next : previous;
 
   // An unmarked variable (including an ambient declaration) is weaker than a
   // marked export. Equal weak claims use a stable owner across file orders.
@@ -90,6 +93,11 @@ function merge(previous: ExportState | undefined, next: ExportState): ExportStat
   if (weakPrevious && weakNext)
     return compareCodeUnits(previous.def.nodeId, next.def.nodeId) <= 0 ? previous : next;
   if (weakPrevious || weakNext) return weakPrevious ? next : previous;
+
+  // A newly inferred route must not erase a pre-existing visible route by
+  // turning it into an ambiguity refusal. Its source dependencies remain.
+  if (!!previous.supplemental !== !!next.supplemental)
+    return previous.supplemental ? next : previous;
 
   return mergeAmbiguity(previous, next);
 }
@@ -103,7 +111,11 @@ function mergeAmbiguity(previous: ExportState, next: ExportState): ExportState {
     previous.candidates[1] === second
   )
     return previous;
-  return { candidates: [first, second], typeOnly: previous.typeOnly };
+  return {
+    candidates: [first, second],
+    typeOnly: previous.typeOnly,
+    ...(previous.supplemental && next.supplemental ? { supplemental: true as const } : {}),
+  };
 }
 
 /**
@@ -145,9 +157,10 @@ export function buildExclusiveModuleExports(
   const namespaceSeeds: Array<readonly [string, string, PublishedExport]> = [];
   function registerDraft(file: string, { source, targetFile, base }: ExportDraft): void {
     const typeOnly = base.typeOnly === true ? true : undefined;
+    const supplemental = source.supplemental === true ? true : undefined;
     if (source.kind === 'wildcard' && source.reexportsName !== false) {
       if (targetFile !== null && targetFile !== file && locals.has(targetFile)) {
-        getOrCreate(byStar, targetFile, () => []).push({ file, typeOnly });
+        getOrCreate(byStar, targetFile, () => []).push({ file, typeOnly, supplemental });
       }
       return;
     }
@@ -166,13 +179,24 @@ export function buildExclusiveModuleExports(
         namespaceSeeds.push([
           file,
           exported,
-          { def, via: [targetFile], namespaceTargetFile: targetFile, typeOnly },
+          {
+            def,
+            via: [targetFile],
+            namespaceTargetFile: targetFile,
+            typeOnly,
+            ...(supplemental ? { supplemental } : {}),
+          },
         ]);
       }
       return;
     }
     const names = getOrCreate(byName, targetFile, () => new Map<string, Forwarding[]>());
-    getOrCreate(names, source.importedName, () => []).push({ file, exported, typeOnly });
+    getOrCreate(names, source.importedName, () => []).push({
+      file,
+      exported,
+      typeOnly,
+      supplemental,
+    });
   }
 
   for (const [file, drafts] of draftsByFile) {
@@ -215,10 +239,14 @@ export function buildExclusiveModuleExports(
         ? state
         : { ...state, via: extendVia(source, state.via), typeOnly: state.typeOnly };
     const deliver = (reader: Forwarding, exported: string) => {
-      const next =
+      const typed =
         reader.typeOnly && !forwarded.typeOnly
           ? { ...forwarded, typeOnly: true as const }
           : forwarded;
+      const next =
+        reader.supplemental && !typed.supplemental
+          ? { ...typed, supplemental: true as const }
+          : typed;
       publish(reader.file, exported, next);
     };
     for (const reader of byName.get(source)?.get(name) ?? []) deliver(reader, reader.exported!);

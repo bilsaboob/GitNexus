@@ -682,6 +682,14 @@ ${unboundCallableQuery('declaration.function')}
 ;; Imports — single anchor per statement; decomposer emits per-specifier markers.
 (import_statement) @import.statement
 
+;; Private evidence captures share the existing query traversal.
+(variable_declarator name: [(array_pattern) (object_pattern)]) @framework.binding
+[(assignment_expression) (augmented_assignment_expression) (update_expression)] @framework.mutation
+(unary_expression operator: "delete") @framework.mutation
+[(await_expression) (yield_expression)] @framework.suspension
+(for_in_statement) @framework.loop
+(public_field_definition name: [(computed_property_name) (string)]) @framework.member
+
 ;; Re-exports: \`export { X } from './y'\` / \`export * from './y'\` /
 ;; \`export * as ns from './y'\` / \`export type { X } from './y'\`.
 ;; Only re-exports (those with a \`from\` clause) emit @import.statement;

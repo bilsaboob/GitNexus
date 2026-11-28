@@ -513,7 +513,20 @@ function isValidCallableFlowSite(value: unknown): value is CallableFlowSite {
         isValidRange(value.callSite) &&
         isSafeIndex(value.parameterIndex) &&
         isValidOperand(value.source) &&
+        (value.supplemental === undefined || typeof value.supplemental === 'boolean') &&
         isOptionalBoundedString(value.directCalleeName)
+      );
+    case 'return':
+      return (
+        isBoundedString(value.ownerName) &&
+        isValidRange(value.ownerRange) &&
+        isValidOperand(value.source)
+      );
+    case 'result':
+      return (
+        isValidRange(value.callSite) &&
+        isValidOperand(value.callee) &&
+        (value.arity === undefined || isSafeIndex(value.arity))
       );
     case 'invoke':
       return (
@@ -555,7 +568,8 @@ function isValidOperand(value: unknown): boolean {
       value.expressionKind === 'binding' ||
       value.expressionKind === 'callable-designator' ||
       value.expressionKind === 'bound-member' ||
-      value.expressionKind === 'anonymous-callable') &&
+      value.expressionKind === 'anonymous-callable' ||
+      value.expressionKind === 'call-result') &&
     isOptionalBoundedString(value.qualifiedName)
   );
 }

@@ -120,6 +120,8 @@ export type {
   CallableFlowLoadSite,
   CallableFlowFormalSite,
   CallableFlowArgumentSite,
+  CallableFlowReturnSite,
+  CallableFlowResultSite,
   CallableFlowInvokeSite,
   CallableFlowSite,
 } from './scope-resolution/callable-flow-site.js';

@@ -53,6 +53,7 @@ import type { ScopeResolver } from '../contract/scope-resolver.js';
 import { reconcileScopeExtractionFailures } from '../scope-extraction-failures.js';
 
 import { logger } from '../../../logger.js';
+import { flushFrameworkFacts } from '../../../graph/framework-evidence.js';
 export interface ScopeResolutionOutput {
   /** True when at least one language ran. */
   readonly ran: boolean;
@@ -585,6 +586,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
         files.length = 0;
         contents.clear();
         for (const fp of filePaths) {
+          flushFrameworkFacts(ctx.graph, fp);
           preExtractedByPath.delete(fp);
         }
         // This language's ParsedFiles are now unreachable (runScopeResolution has

@@ -389,18 +389,31 @@ const ROUTE_NODE_CORE_PROJECTION =
 
 const LEGACY_ROUTE_NODE_QUERY = `MATCH (n:\`Route\`) RETURN ${ROUTE_NODE_CORE_PROJECTION}`;
 
-const isMissingRouteRuntimePropertyError = (err: unknown): boolean => {
+const getLegacyNodeQuery = (
+  table: string,
+  includeContent: boolean,
+  err: unknown,
+): string | undefined => {
   const message = err instanceof Error ? err.message : String(err);
+  if (table === 'File') {
+    // Native direct reads and prepared reads fail before rows on an old schema.
+    return /^(?:Prepare failed: )?Binder exception: Cannot find property frameworkEvidence for n\.$/i.test(
+      message,
+    )
+      ? getNodeQuery(table, includeContent, false)
+      : undefined;
+  }
+  if (table !== 'Route') return undefined;
   const mentionsRuntimeProperty = ['runtimeConfirmed', 'runtimeSource', 'runtimeStatus'].some(
     (property) => message.includes(property),
   );
 
-  return (
-    mentionsRuntimeProperty &&
+  return mentionsRuntimeProperty &&
     (/cannot find property/i.test(message) ||
       /property .* does not exist/i.test(message) ||
       /property .* not found/i.test(message))
-  );
+    ? LEGACY_ROUTE_NODE_QUERY
+    : undefined;
 };
 
 export const buildGraph = async (
@@ -414,8 +427,9 @@ export const buildGraph = async (
         nodes.push(mapGraphNodeRow(table, row, includeContent));
       }
     } catch (err) {
-      if (table === 'Route' && isMissingRouteRuntimePropertyError(err)) {
-        const rows = await executeQuery(LEGACY_ROUTE_NODE_QUERY);
+      const legacyQuery = getLegacyNodeQuery(table, includeContent, err);
+      if (legacyQuery) {
+        const rows = await executeQuery(legacyQuery);
         for (const row of rows) {
           nodes.push(mapGraphNodeRow(table, row, includeContent));
         }
@@ -442,7 +456,11 @@ const GRAPH_RELATIONSHIP_QUERY =
 
 const quoteNodeTable = (table: string): string => `\`${table.replace(/`/g, '``')}\``;
 
-export const getNodeQuery = (table: string, includeContent: boolean): string => {
+export const getNodeQuery = (
+  table: string,
+  includeContent: boolean,
+  includeFrameworkEvidence = true,
+): string => {
   const tableLabel = quoteNodeTable(table);
 
   if (table === 'BasicBlock') {
@@ -454,9 +472,10 @@ export const getNodeQuery = (table: string, includeContent: boolean): string => 
     return `MATCH (n:${tableLabel}) RETURN n.id AS id, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine, n.text AS text`;
   }
   if (table === 'File') {
-    return includeContent
+    const query = includeContent
       ? `MATCH (n:${tableLabel}) RETURN n.id AS id, n.name AS name, n.filePath AS filePath, n.content AS content`
       : `MATCH (n:${tableLabel}) RETURN n.id AS id, n.name AS name, n.filePath AS filePath`;
+    return includeFrameworkEvidence ? `${query}, n.frameworkEvidence AS frameworkEvidence` : query;
   }
   if (table === 'Folder') {
     return `MATCH (n:${tableLabel}) RETURN n.id AS id, n.name AS name, n.filePath AS filePath`;
@@ -497,6 +516,7 @@ const mapGraphNodeRow = (table: string, row: any, includeContent: boolean): Grap
     endLine: row.endLine,
     text: row.text,
     content: includeContent ? row.content : undefined,
+    frameworkEvidence: table === 'File' ? (row.frameworkEvidence ?? undefined) : undefined,
     responseKeys: row.responseKeys,
     errorKeys: row.errorKeys,
     middleware: row.middleware,
@@ -551,8 +571,10 @@ export const streamGraphNdjson = async (
   signal?: AbortSignal,
 ): Promise<void> => {
   for (const table of NODE_TABLES) {
+    let rowStarted = false;
     try {
       await streamQuery(getNodeQuery(table, includeContent), async (row) => {
+        rowStarted = true;
         await writeNdjsonRecord(
           res,
           {
@@ -563,8 +585,11 @@ export const streamGraphNdjson = async (
         );
       });
     } catch (err) {
-      if (table === 'Route' && isMissingRouteRuntimePropertyError(err)) {
-        await streamQuery(LEGACY_ROUTE_NODE_QUERY, async (row) => {
+      const legacyQuery = getLegacyNodeQuery(table, includeContent, err);
+      if (legacyQuery) {
+        // Never replay a table whose response has already started.
+        if (rowStarted) throw err;
+        await streamQuery(legacyQuery, async (row) => {
           await writeNdjsonRecord(
             res,
             {

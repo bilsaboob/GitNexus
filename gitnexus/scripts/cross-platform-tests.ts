@@ -403,6 +403,8 @@ const SPAWN_CLI = [
 // Worker threads tests — exercise real worker_threads which have
 // platform-specific behavior (thread spawning, IPC, exit handling)
 const WORKER_THREADS = [
+  'test/integration/typescript-framework-resolution.test.ts',
+  'test/integration/typescript-framework-evidence-pipeline.test.ts',
   // Native callback parsing and exact caller/summary ownership (#3489).
   'test/integration/cfg/interproc-taint.test.ts',
   // AdonisJS sources and Lucid sinks through a real parse worker, then the
@@ -424,6 +426,12 @@ const WORKER_THREADS = [
 
 // Native addon smoke tests — verify binary compatibility and recovery on each OS.
 const NATIVE_ADDON_SMOKE = [
+  'test/unit/typescript-framework-flow.test.ts',
+  'test/unit/framework-shared-contracts.test.ts',
+  'test/unit/framework-evidence-preservation.test.ts',
+  'test/unit/scope-resolution/typescript/typescript-dispatch-augmentation.test.ts',
+  'test/unit/scope-resolution/typescript/typescript-callable-returns.test.ts',
+  'test/unit/typescript-framework-evidence.test.ts',
   // bunx skips the native install copy; recover it before recording identity.
   'test/unit/lbug-native-check.test.ts',
   'test/unit/lazy-action.test.ts',

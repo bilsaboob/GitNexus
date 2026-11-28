@@ -47,6 +47,7 @@ import {
   type RepositoryQueryResult,
 } from './multi-repo-query.js';
 import { queryClassBeanMetadata } from './bean-metadata.js';
+import { enrichFrameworkEvidence } from './framework-evidence.js';
 import { GUARD_TAINT_LIMITATION } from '../taint-limitations.js';
 import { querySpringAopMetadata } from './aop-metadata.js';
 import {
@@ -4263,6 +4264,8 @@ export class LocalBackend {
       timer.stop();
     }
 
+    await enrichFrameworkEvidence(repo.lbugPath, [...process_symbols, ...returnedDefinitions]);
+
     // End-to-end wall time — deliberately a separate mark so callers can
     // compare sum(phases) vs wall to see how much Promise.all concurrency
     // saved. Must come before summary() so it's included.
@@ -6066,21 +6069,24 @@ export class LocalBackend {
       }
     }
 
+    const symbol = {
+      uid: sym.id || sym[0],
+      name: sym.name || sym[1],
+      kind: symKind,
+      filePath: sym.filePath || sym[3],
+      startLine: toDisplayLine(sym.startLine ?? sym[4]),
+      endLine: toDisplayLine(sym.endLine ?? sym[5]),
+      ...(includeContent && (sym.content || sym[6]) ? { content: sym.content || sym[6] } : {}),
+      ...(methodMetadata ? { methodMetadata } : {}),
+      ...(beanMetadata ? { bean: beanMetadata } : {}),
+      ...(aopMetadata ? { aop: aopMetadata } : {}),
+    };
+    await enrichFrameworkEvidence(repo.lbugPath, [symbol]);
+
     return {
       status: 'found',
       ...(contentAvailability ? { contentAvailability } : {}),
-      symbol: {
-        uid: sym.id || sym[0],
-        name: sym.name || sym[1],
-        kind: symKind,
-        filePath: sym.filePath || sym[3],
-        startLine: toDisplayLine(sym.startLine ?? sym[4]),
-        endLine: toDisplayLine(sym.endLine ?? sym[5]),
-        ...(includeContent && (sym.content || sym[6]) ? { content: sym.content || sym[6] } : {}),
-        ...(methodMetadata ? { methodMetadata } : {}),
-        ...(beanMetadata ? { bean: beanMetadata } : {}),
-        ...(aopMetadata ? { aop: aopMetadata } : {}),
-      },
+      symbol,
       ...epistemic,
       incoming: categorize(incomingRows),
       outgoing: categorize(outgoingRows),

@@ -44,8 +44,14 @@ import type {
   ReferenceSite,
   ScopeId,
   SymbolDefinition,
+  TypeRef,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
+import {
+  appendFrameworkFacts,
+  type FrameworkDiagnostic,
+  type FrameworkRange,
+} from '../../../graph/framework-evidence.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { tryEmitEdge, type CalleeIdCaptureCtx } from '../graph-bridge/edges.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -57,6 +63,7 @@ import {
   isNamespaceNameShadowed,
   isOwnerNameShadowedBySomethingElse,
   lookupBindingsAt,
+  lookupNameClaim,
 } from '../scope/walkers.js';
 import {
   collectNamespaceTargets,
@@ -67,8 +74,120 @@ import type { SemanticModel } from '../../model/semantic-model.js';
 import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
 import {
   sourceBindingForDefinition,
+  type SourceBindingResolution,
   type SourceBindingRecorder,
 } from '../source-binding-resolution.js';
+import type { ScopeResolver } from '../contract/scope-resolver.js';
+import type { WorkspaceResolutionIndex } from '../workspace-index.js';
+import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
+import {
+  decodeReceiverChain,
+  type DecodedReceiverChain,
+} from '../../utils/receiver-chain-codec.js';
+import { resolveOwnerQualifiedMember, resolveOwnerQualifiedReceiver } from './compound-receiver.js';
+import { narrowOverloadCandidates } from './overload-narrowing.js';
+
+/** Provider-proven allocation identities, never property-name guesses. */
+export interface PropertyDispatchEvidence {
+  readonly namespace: string;
+  readonly diagnostics?: readonly FrameworkDiagnostic[];
+  memberReturnType?(member: SymbolDefinition): TypeRef | undefined;
+  registration(site: ReferenceSite): string | undefined;
+  receiver(site: ReferenceSite):
+    | {
+        allocation?: string;
+        resolution: 'resolved' | 'unresolved' | 'ambiguous';
+      }
+    | undefined;
+}
+
+export interface PropertyDispatchSupplement {
+  readonly provider: ScopeResolver;
+  readonly index: WorkspaceResolutionIndex;
+  /** Captured separately so extra precision cannot overflow a legacy flow cell. */
+  readonly calleeIdSink?: CalleeIdSink;
+}
+
+const MAX_SUPPLEMENTAL_SITES_PER_FILE = 1024;
+
+interface SupplementalDispatchSite {
+  site: ReferenceSite;
+  namespace: string;
+  rule: string;
+  allocation?: string;
+  chain?: DecodedReceiverChain;
+  resolution: 'resolved' | 'unresolved' | 'ambiguous';
+}
+
+function evidenceRange(range: ReferenceSite['atRange']): FrameworkRange {
+  return {
+    startLine: range.startLine,
+    startColumn: range.startCol,
+    endLine: range.endLine,
+    endColumn: range.endCol,
+  };
+}
+
+/** Qualified facts are separate from legacy edge confidence/reason fields. */
+function appendDispatchEvidence(
+  graph: KnowledgeGraph,
+  scopes: ScopeResolutionIndexes,
+  nodeLookup: GraphNodeLookup,
+  filePath: string,
+  site: ReferenceSite,
+  namespace: string,
+  rule: string,
+  target: SymbolDefinition | undefined,
+  resolution: 'resolved' | 'unresolved' | 'ambiguous',
+): void {
+  const range = evidenceRange(site.atRange);
+  const targetId =
+    target === undefined ? undefined : resolveDefGraphId(target.filePath, target, nodeLookup);
+  const targetRange =
+    target === undefined
+      ? undefined
+      : (target.declarationRange ?? scopes.defs.get(target.nodeId)?.declarationRange);
+  const resolved = targetId !== undefined && targetRange !== undefined;
+  appendFrameworkFacts(
+    graph,
+    filePath,
+    [
+      {
+        kind: resolved ? 'relation' : 'property',
+        term: `${namespace}.${rule}`,
+        subject: {
+          ...range,
+          filePath,
+          name: site.name,
+          nodeId: resolveCallerGraphId(
+            site.callerScope ?? site.inScope,
+            scopes,
+            nodeLookup,
+            site.atRange,
+          ),
+        },
+        range,
+        provenance: {
+          module: namespace,
+          name: site.name,
+          basis: resolved ? 'resolved-symbol' : 'heuristic',
+          rule,
+        },
+        ...(resolved
+          ? {
+              target: {
+                ...evidenceRange(targetRange),
+                filePath: target!.filePath,
+                nodeId: targetId,
+                resolution: 'resolved' as const,
+              },
+            }
+          : { value: resolution === 'resolved' ? 'unresolved' : resolution }),
+      },
+    ],
+    { resolution: 'workspace' },
+  );
+}
 
 /**
  * Keys registered by more than this many distinct functions are skipped —
@@ -426,6 +545,7 @@ export function emitPropertyDispatchCalls(
   publishesImportedNames = false,
   namespaceOptions?: NamespaceTargetOptions,
   recordSourceBinding?: SourceBindingRecorder,
+  supplemental?: PropertyDispatchSupplement,
 ): {
   usesEmitted: number;
   callsEmitted: number;
@@ -434,13 +554,62 @@ export function emitPropertyDispatchCalls(
 } {
   const seen = new Set<string>();
   let usesEmitted = 0;
+  const qualified = new Map<string, Map<string, SymbolDefinition | null>>();
+  const memberReturns = new Map<
+    string,
+    NonNullable<PropertyDispatchEvidence['memberReturnType']>
+  >();
+  const supplementalSites = new Map<string, SupplementalDispatchSite[]>();
 
   // Sweep 1 — resolve every value-ref site: emit the USES registration edge
   // and index dispatchable registrations by property key.
   const registrations = new Map<string, Map<string, SymbolDefinition>>();
   for (const parsed of parsedFiles) {
+    const evidence = supplemental?.provider.propertyDispatchEvidence?.(parsed, scopes);
+    if (evidence !== undefined) {
+      if (evidence.memberReturnType !== undefined)
+        memberReturns.set(parsed.filePath, evidence.memberReturnType);
+      if (evidence.diagnostics?.length) {
+        appendFrameworkFacts(graph, parsed.filePath, [], { diagnostics: evidence.diagnostics });
+      }
+    }
+    const queuedSites: SupplementalDispatchSite[] = [];
+    let retainedSites = 0;
+    let omittedSites = 0;
     for (const site of parsed.referenceSites) {
+      if (site.kind === 'call' && site.callForm === 'member' && supplemental !== undefined) {
+        const capability = supplemental.provider.supplementalReceiverEvidence;
+        const receiver = evidence?.receiver(site);
+        const chain =
+          capability === undefined ? undefined : decodeReceiverChain(site.receiverChain);
+        const hasCallChain = chain?.steps.some((step) => step.kind === 'call') === true;
+        if (receiver !== undefined || hasCallChain) {
+          if (retainedSites >= MAX_SUPPLEMENTAL_SITES_PER_FILE) {
+            omittedSites++;
+          } else {
+            retainedSites++;
+            if (receiver !== undefined && evidence !== undefined) {
+              queuedSites.push({
+                site,
+                namespace: evidence.namespace,
+                rule: 'allocation-qualified-dispatch',
+                ...receiver,
+              });
+            }
+            if (hasCallChain) {
+              queuedSites.push({
+                site,
+                namespace: capability!.namespace,
+                rule: 'owner-qualified-dispatch',
+                chain,
+                resolution: 'unresolved',
+              });
+            }
+          }
+        }
+      }
       if (site.kind !== 'value-ref') continue;
+      let binding: SourceBindingResolution | undefined;
       const def = resolveValueRefTarget(
         site,
         parsed.filePath,
@@ -448,7 +617,12 @@ export function emitPropertyDispatchCalls(
         model,
         publishesImportedNames,
         namespaceOptions,
-        recordSourceBinding,
+        evidence === undefined
+          ? recordSourceBinding
+          : (reference, resolution) => {
+              binding = resolution;
+              recordSourceBinding?.(reference, resolution);
+            },
       );
       if (def === undefined) continue;
 
@@ -456,12 +630,50 @@ export function emitPropertyDispatchCalls(
       if (ok) usesEmitted++;
 
       if (site.propertyKey === undefined) continue;
+      const allocation = evidence?.registration(site);
+      if (allocation !== undefined && binding?.status === 'resolved') {
+        // The legacy callable-only walk can step over a non-callable shadow.
+        // Its edge survives, but such a guess cannot qualify an allocation.
+        const claim =
+          site.explicitReceiver === undefined
+            ? lookupNameClaim(site.inScope, site.name, scopes, {
+                position: site.atRange,
+                purpose: 'value',
+              })
+            : undefined;
+        const grounded =
+          claim === undefined ||
+          (claim.bindings.length > 0 &&
+            claim.bindings.every((candidate) => candidate.def.nodeId === def.nodeId));
+        if (grounded) {
+          let properties = qualified.get(allocation);
+          if (properties === undefined) qualified.set(allocation, (properties = new Map()));
+          const previous = properties.get(site.propertyKey);
+          properties.set(
+            site.propertyKey,
+            previous === undefined || previous?.nodeId === def.nodeId ? def : null,
+          );
+        }
+      }
       let byDef = registrations.get(site.propertyKey);
       if (byDef === undefined) {
         byDef = new Map<string, SymbolDefinition>();
         registrations.set(site.propertyKey, byDef);
       }
       byDef.set(def.nodeId, def);
+    }
+    if (queuedSites.length > 0) supplementalSites.set(parsed.filePath, queuedSites);
+    if (omittedSites > 0) {
+      const namespace =
+        evidence?.namespace ?? supplemental!.provider.supplementalReceiverEvidence!.namespace;
+      appendFrameworkFacts(graph, parsed.filePath, [], {
+        diagnostics: [
+          {
+            code: `${namespace}.dispatch-site-budget`,
+            count: omittedSites,
+          },
+        ],
+      });
     }
   }
 
@@ -503,6 +715,88 @@ export function emitPropertyDispatchCalls(
           );
           if (ok) callsEmitted++;
         }
+      }
+    }
+  }
+  // Drain only bounded candidates gathered in sweep 1, never another file/site
+  // scan. Existing edges win even when a streaming writer has already flushed.
+  for (const [filePath, candidates] of supplementalSites) {
+    for (const candidate of candidates) {
+      const { site, namespace, rule } = candidate;
+      let target =
+        candidate.allocation === undefined
+          ? undefined
+          : qualified.get(candidate.allocation)?.get(site.name);
+      let resolution: SupplementalDispatchSite['resolution'] =
+        target === null
+          ? 'ambiguous'
+          : target === undefined && candidate.resolution === 'resolved'
+            ? 'unresolved'
+            : candidate.resolution;
+      if (candidate.chain !== undefined) {
+        const provider = supplemental!.provider;
+        const owner = resolveOwnerQualifiedReceiver(
+          candidate.chain,
+          site.inScope,
+          scopes,
+          supplemental!.index,
+          {
+            lookupPosition: site.atRange,
+            hoistTypeBindingsToModule: provider.hoistTypeBindingsToModule,
+            lookupOwnedMethods: (ownerId, name) => model.methods.lookupAllByOwner(ownerId, name),
+            declaredReturnTypeForMember: (member) => memberReturns.get(member.filePath)?.(member),
+            elementTypeOf: provider.elementTypeOf,
+            qualifiedTypeLookupSpelling: provider.qualifiedTypeLookupSpelling,
+            stripTypePreservingDecoration: provider.stripTypePreservingDecoration,
+          },
+        );
+        resolution = owner.resolution;
+        if (owner.def !== undefined) {
+          const ancestors = scopes.methodDispatch.mroFor(owner.def.nodeId);
+          for (let i = -1; i < ancestors.length; i++) {
+            const ownerId = i < 0 ? owner.def.nodeId : ancestors[i]!;
+            const selected = resolveOwnerQualifiedMember(
+              ownerId,
+              site.name,
+              scopes,
+              supplemental!.index,
+              (id, name) => model.methods.lookupAllByOwner(id, name),
+            );
+            if (selected.resolution === 'ambiguous') {
+              resolution = 'ambiguous';
+              break;
+            }
+            const member = selected.def;
+            if (member === undefined) continue;
+            if (
+              !member.isDeleted &&
+              narrowOverloadCandidates([member], site.arity, site.argumentTypes).length === 1
+            ) {
+              target = member;
+            }
+            break;
+          }
+        }
+        if (target === undefined && resolution === 'resolved') resolution = 'unresolved';
+      }
+      appendDispatchEvidence(
+        graph,
+        scopes,
+        nodeLookup,
+        filePath,
+        site,
+        namespace,
+        rule,
+        resolution === 'resolved' ? (target ?? undefined) : undefined,
+        resolution,
+      );
+      if (target !== undefined && target !== null && resolution === 'resolved') {
+        const capture =
+          supplemental?.calleeIdSink === undefined
+            ? undefined
+            : { sink: supplemental.calleeIdSink, filePath };
+        if (tryEmitEdge(graph, scopes, nodeLookup, site, target, rule, seen, 0.85, false, capture))
+          callsEmitted++;
       }
     }
   }

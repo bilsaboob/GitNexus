@@ -22,6 +22,8 @@
  * - `address` / `store` / `load` — indirection through a pointer cell.
  * - `formal` — a parameter cell of a known function, by index.
  * - `argument` — a callable passed at a call site, binding to that `formal`.
+ * - `return` / `result` — an existing callable's returned value and the
+ *   distinct result cell of a call, when enabled by the provider.
  * - `invoke` — a call THROUGH a cell (`f()`), the site that ultimately becomes
  *   a `CALLS` edge once the cell's target set is known.
  *
@@ -170,6 +172,14 @@ export interface CallableFlowCaptureOptions {
    * (mirrors `extractAssignment`).
    */
   readonly valueAlternatives?: (node: SyntaxNode) => readonly SyntaxNode[] | undefined;
+  /** Opt in to exact call-result cells, distinct from the callee's binding. */
+  readonly captureCallResults?: boolean;
+  /** Explicit/implicit return expressions, inspected during the existing walk. */
+  readonly returnedExpression?: (node: SyntaxNode) => SyntaxNode | undefined;
+  /** Whether calling this owner directly produces its returned value. */
+  readonly returnsCallableValue?: (owner: SyntaxNode) => boolean;
+  /** Provider-local call syntax missing from its ordinary reference query. */
+  readonly additionalCallCaptures?: (call: SyntaxNode) => readonly CaptureMatch[];
 }
 
 interface OperandSyntax {
@@ -185,7 +195,8 @@ interface OperandSyntax {
     | 'binding'
     | 'callable-designator'
     | 'bound-member'
-    | 'anonymous-callable';
+    | 'anonymous-callable'
+    | 'call-result';
 }
 
 interface AssignmentParts {
@@ -276,6 +287,9 @@ export function synthesizeCallableFlowCaptures(
   const valueBindings = buildValueBindingIndex(nodes, parentById, assignments, functions, options);
 
   const out: CaptureMatch[] = [];
+  const functionsById =
+    options.returnedExpression === undefined ? undefined : new Map<number, FunctionInfo>();
+  const returnOwnerById = new Map<number, SyntaxNode | null>();
   for (const assignment of assignments) {
     for (const source of valueAlternatives(assignment.source, options)) {
       emitAssignmentFact(
@@ -287,13 +301,47 @@ export function synthesizeCallableFlowCaptures(
       );
     }
   }
-  for (const fn of functions) emitFormalFacts(fn, options, out);
+  for (const fn of functions) {
+    functionsById?.set(fn.node.id, fn);
+    emitFormalFacts(fn, options, out);
+  }
   for (const node of nodes) {
+    const returned = options.returnedExpression?.(node);
+    if (returned !== undefined) {
+      const owner = nearestFunctionOwner(node, parentById, returnOwnerById, options);
+      const fn = owner === undefined ? undefined : functionsById?.get(owner.id);
+      if (fn !== undefined && options.returnsCallableValue?.(fn.node) !== false) {
+        for (const value of valueAlternatives(returned, options)) {
+          const source = operandSyntax(value, options, false, valueBindings);
+          if (
+            source === undefined ||
+            source.anonymousCallable ||
+            (!source.directDesignator && source.expressionKind !== 'call-result')
+          )
+            continue;
+          out.push({
+            '@callable-flow.return': nodeToCapture('@callable-flow.return', node),
+            '@callable-flow.owner': syntheticCapture('@callable-flow.owner', fn.node, fn.name),
+            '@callable-flow.source': operandCapture('@callable-flow.source', source),
+            ...operandMetadataCaptures('source', source),
+          });
+        }
+      }
+    }
     if (
       options.callNodeTypes.has(node.type) &&
       (options.isCallNode === undefined || options.isCallNode(node))
     ) {
-      emitCallFacts(node, knownCallableNames, valueBindings, options, out);
+      const additional = options.additionalCallCaptures?.(node);
+      if (additional !== undefined) out.push(...additional);
+      emitCallFacts(
+        node,
+        knownCallableNames,
+        valueBindings,
+        options,
+        out,
+        (additional?.length ?? 0) > 0,
+      );
     }
   }
 
@@ -941,6 +989,7 @@ function emitAssignmentFact(
   // `*slot = factory()` stores `factory` itself into `slot`.
   if (
     !source.directDesignator &&
+    source.expressionKind !== 'call-result' &&
     !sourceIsKnownCallable &&
     source.indirection === 0 &&
     !source.addressOf
@@ -1048,6 +1097,7 @@ function emitCallFacts(
   valueBindings: ValueBindingIndex,
   options: CallableFlowCaptureOptions,
   out: CaptureMatch[],
+  supplemental = false,
 ): void {
   const calleeNode =
     options.extractCallCallee?.(call) ??
@@ -1066,6 +1116,22 @@ function emitCallFacts(
   const callee = operandSyntax(calleeNode, options, false, undefined, valueBindings);
   const calleeIsValueBinding =
     callee !== undefined && isVisibleValueBinding(call, callee.name, valueBindings, options);
+  if (
+    options.captureCallResults === true &&
+    callee !== undefined &&
+    (callee.directDesignator || callee.expressionKind === 'call-result')
+  ) {
+    out.push({
+      '@callable-flow.result': nodeToCapture('@callable-flow.result', callSite),
+      '@callable-flow.callee': operandCapture('@callable-flow.callee', callee),
+      ...operandMetadataCaptures('callee', callee),
+      '@callable-flow.arity': syntheticCapture(
+        '@callable-flow.arity',
+        callSite,
+        String(args.length),
+      ),
+    });
+  }
   // A direct callee NAME exists only when the call spells its callee as a
   // designator (`f(x)`, `ns.f(x)`). A receiver-less member (Zig's decl
   // literal `.init(x)`, whose receiver is an inferred type) or a computed
@@ -1088,7 +1154,12 @@ function emitCallFacts(
     if (rawSource === undefined) continue;
     // A call/constructor/composite result is a produced value, not a reference
     // to the terminal identifier inside the expression.
-    if (!rawSource.directDesignator && rawSource.indirection === 0 && !rawSource.addressOf) {
+    if (
+      !rawSource.directDesignator &&
+      rawSource.expressionKind !== 'call-result' &&
+      rawSource.indirection === 0 &&
+      !rawSource.addressOf
+    ) {
       continue;
     }
     const sourceIsValueBinding = isVisibleValueBinding(
@@ -1121,6 +1192,7 @@ function emitCallFacts(
       !sourceIsValueBinding &&
       !sourceIsKnownCallable &&
       !rawSource.directDesignator &&
+      rawSource.expressionKind !== 'call-result' &&
       !rawSource.addressOf
     ) {
       continue;
@@ -1134,6 +1206,15 @@ function emitCallFacts(
       ),
       '@callable-flow.source': operandCapture('@callable-flow.source', source),
       ...operandMetadataCaptures('source', source),
+      ...(supplemental
+        ? {
+            '@callable-flow.supplemental': syntheticCapture(
+              '@callable-flow.supplemental',
+              callSite,
+              'true',
+            ),
+          }
+        : {}),
       ...(source.indirection > 0
         ? {
             '@callable-flow.source-indirection': syntheticCapture(
@@ -1203,7 +1284,26 @@ function emitCallFacts(
   }
 
   if (callee === undefined) return;
-  if (callee.indirection > 0 || calleeIsValueBinding) {
+  if (callee.expressionKind === 'call-result') {
+    // Keep a pre-existing through-binding interpretation alongside the new
+    // result cell. Adding return precision must not erase legacy alternatives.
+    const legacy = operandSyntax(calleeNode, options, false, undefined, valueBindings, false);
+    const legacyBinding =
+      legacy !== undefined && isVisibleValueBinding(call, legacy.name, valueBindings, options);
+    if (legacy !== undefined && (legacy.indirection > 0 || legacyBinding)) {
+      emitInvoke(
+        callSite,
+        !legacyBinding && knownCallableNames.has(legacy.name)
+          ? asCallableDesignator(legacy)
+          : legacy,
+        'indirect',
+        args.length,
+        out,
+        options,
+      );
+    }
+  }
+  if (callee.indirection > 0 || calleeIsValueBinding || callee.expressionKind === 'call-result') {
     const invokeCallee =
       !calleeIsValueBinding && knownCallableNames.has(callee.name)
         ? asCallableDesignator(callee)
@@ -1258,7 +1358,10 @@ function emitInvoke(
       '@reference.name': operandCapture('@reference.name', callee),
       '@reference.arity': syntheticCapture('@reference.arity', call, String(arity)),
     });
-  } else if (options.emitCanonicalInvokeReference === true) {
+  } else if (
+    options.emitCanonicalInvokeReference === true &&
+    callee.expressionKind !== 'call-result'
+  ) {
     out.push({
       '@reference.call.free': nodeToCapture('@reference.call.free', call),
       '@reference.name': operandCapture('@reference.name', callee),
@@ -1374,6 +1477,7 @@ function operandSyntax(
   declarationBinding = false,
   argumentOf?: ValueBindingIndex,
   bindings: ValueBindingIndex | undefined = argumentOf,
+  allowCallResult = true,
 ): OperandSyntax | undefined {
   if (declarationBinding) {
     const binding = bindingIdentifier(input, options);
@@ -1411,6 +1515,23 @@ function operandSyntax(
   let addressOf = false;
 
   for (let guard = 0; guard < 16; guard++) {
+    if (
+      allowCallResult &&
+      options.captureCallResults === true &&
+      options.callNodeTypes.has(node.type) &&
+      (options.isCallNode === undefined || options.isCallNode(node))
+    ) {
+      return {
+        name: '<call-result>',
+        node: options.callSiteNode?.(node) ?? node,
+        indirection: 0,
+        addressOf: false,
+        directDesignator: false,
+        callableReference: false,
+        anonymousCallable: false,
+        expressionKind: 'call-result',
+      };
+    }
     if (options.functionNodeTypes.has(node.type)) {
       return {
         name: '<anonymous>',

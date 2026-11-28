@@ -53,6 +53,7 @@ HANDOFF*.md
 
 .env*.local
 .gitnexus
+.funtasia-gitnexus/
 .claude/settings.local.json
 
 # Claude Code worktrees

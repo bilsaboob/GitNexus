@@ -207,6 +207,46 @@ describe('callable-value-flow dependency worklist', () => {
 });
 
 describe('collectDeferredIndirectCollection', () => {
+  it('activates supplementary returned invocations without deferring the factory at the same start', () => {
+    const factoryCall = range(3);
+    const parsed: ParsedFile = {
+      filePath: FILE,
+      moduleScope: MODULE,
+      scopes: [],
+      parsedImports: [],
+      localDefs: [],
+      referenceSites: [
+        {
+          name: 'factory',
+          kind: 'call',
+          callForm: 'free',
+          inScope: MODULE,
+          atRange: factoryCall,
+        },
+      ],
+      callableFlowSites: [
+        {
+          kind: 'invoke',
+          inScope: MODULE,
+          callSite: { ...factoryCall, endCol: 10 },
+          callee: { ...operand('<call-result>', 3), expressionKind: 'call-result' },
+          invocationKind: 'indirect',
+          arity: 1,
+        },
+        {
+          kind: 'argument',
+          callSite: { ...factoryCall, endCol: 10 },
+          parameterIndex: 0,
+          source: operand('target', 3),
+        },
+      ],
+    };
+    const collected = collectDeferredIndirectCollection([parsed]);
+    expect(collected.hasSupplementalInvokes).toBe(true);
+    expect([...collected.sites]).toEqual([]);
+    expect([...collected.argumentSites]).toEqual([`${FILE}:3:0`]);
+  });
+
   it('retains no per-call signature index when there are no indirect invocations', () => {
     const parsed: ParsedFile = {
       filePath: FILE,

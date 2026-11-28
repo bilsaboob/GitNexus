@@ -117,6 +117,8 @@ export type ParsedImport = ParsedImportSyntax & {
   readonly bindsAtLexicalScope?: boolean;
   /** An export dependency publishes names without importing them locally. */
   readonly exportsOnly?: boolean;
+  /** Newly synthesized provenance; retain it separately from legacy flow budgets. */
+  readonly supplemental?: boolean;
   /** Ordered namespace filters retained from the source declaration. */
   readonly nameFilters?: readonly {
     readonly kind: 'show' | 'hide';
@@ -533,6 +535,7 @@ export interface Callsite {
  * bounded-fixpoint linking (RFC §3.2).
  */
 export interface ImportEdge {
+  readonly supplemental?: boolean;
   readonly nameFilters?: ParsedImport['nameFilters'];
   readonly atRange?: Range;
   /** How this scope sees the imported name (after alias). */

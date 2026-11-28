@@ -867,7 +867,7 @@ invoke(assigned);
     expect(edge!.rel.targetId).toContain('Worker.run');
   }, 60_000);
 
-  it('does not reinterpret call results passed as arguments as callable designators', async () => {
+  it('propagates a proven returned callable without treating its factory as the callable', async () => {
     const result = await runSource(
       'ts',
       `
@@ -878,8 +878,14 @@ invoke(factory());
 `,
     );
 
-    expect(callableCallSiteLines(result, 'invoke', 'target')).toEqual([]);
+    expect(callableCallSiteLines(result, 'invoke', 'target')).toEqual([4]);
     expect(callableCallSiteLines(result, 'invoke', 'factory')).toEqual([]);
+    expect(callsFrom(result, 'main.ts')).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ target: 'factory' }),
+        expect.objectContaining({ target: 'invoke' }),
+      ]),
+    );
   }, 60_000);
 
   it('resolves COBOL procedure pointers in sequence-numbered fixed format (#2522 review)', async () => {

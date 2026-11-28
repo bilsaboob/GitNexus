@@ -12,9 +12,12 @@ import { describe, it, expect } from 'vitest';
 import fs from 'fs/promises';
 import path from 'path';
 import { PassThrough } from 'node:stream';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import type { Response } from 'express';
 import type { GraphRelationship } from 'gitnexus-shared';
 import { withTestLbugDB } from '../helpers/test-indexed-db.js';
+import { createTempDir } from '../helpers/test-db.js';
 import { skipUnlessFtsAvailable } from '../helpers/fts-availability.js';
 import {
   SPRING_AUTO_CONFIGURATION_SYNTHETIC_DESCRIPTION,
@@ -717,3 +720,199 @@ withTestLbugDB(
     },
   },
 );
+
+describe('File framework evidence persistence', () => {
+  it('reads a legacy File schema without losing nodes in JSON or NDJSON', async () => {
+    const tmp = await createTempDir();
+    const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+    const { buildGraph, getNodeQuery, streamGraphNdjson } = await import('../../src/server/api.js');
+    try {
+      await adapter.initLbug(path.join(tmp.dbPath, 'lbug'));
+      await adapter.executeQuery('ALTER TABLE File DROP frameworkEvidence');
+      await adapter.executeQuery(
+        "CREATE (:File {id: 'File:legacy.ts', name: 'legacy.ts', filePath: 'legacy.ts', content: '// legacy'})",
+      );
+      for (const includeContent of [false, true]) {
+        await expect(adapter.executeQuery(getNodeQuery('File', includeContent))).rejects.toThrow(
+          'Binder exception: Cannot find property frameworkEvidence for n.',
+        );
+        const buffered = JSON.parse(JSON.stringify(await buildGraph(includeContent)));
+        expect(buffered.nodes).toEqual([
+          {
+            id: 'File:legacy.ts',
+            label: 'File',
+            properties: {
+              name: 'legacy.ts',
+              filePath: 'legacy.ts',
+              ...(includeContent ? { content: '// legacy' } : {}),
+            },
+          },
+        ]);
+        const response = new PassThrough();
+        const chunks: string[] = [];
+        response.on('data', (chunk) => chunks.push(chunk.toString()));
+        await streamGraphNdjson(response as unknown as Response, includeContent);
+        expect(chunks.map((chunk) => JSON.parse(chunk))).toEqual([
+          { type: 'node', data: buffered.nodes[0] },
+        ]);
+      }
+    } finally {
+      await adapter.closeLbug();
+      await tmp.cleanup();
+    }
+  });
+
+  it('survives COPY, CREATE, MERGE and reload, then clears only replaced or deleted files', async () => {
+    const tmp = await createTempDir();
+    const dbPath = path.join(tmp.dbPath, 'lbug');
+    const evidence = JSON.stringify({
+      version: 1,
+      facts: [{ kind: 'cleanup', name: 'it\'s "quoted", \\path\n\u03bb', line: 3 }],
+    });
+    const replacement = JSON.stringify({ version: 1, facts: [{ kind: 'mount', line: 4 }] });
+    const emptyFacts = '{"version":1,"facts":[]}';
+    const adapterUrl = new URL('../../src/core/lbug/lbug-adapter.ts', import.meta.url).href;
+    const graphUrl = new URL('../../src/core/graph/graph.ts', import.meta.url).href;
+    const runChild = (body: string) =>
+      execFileSync(
+        process.execPath,
+        [
+          '--import',
+          'tsx',
+          '--input-type=module',
+          '-e',
+          `import assert from 'node:assert/strict';
+           import * as adapter from ${JSON.stringify(adapterUrl)};
+           import { createKnowledgeGraph } from ${JSON.stringify(graphUrl)};
+           const dbPath = ${JSON.stringify(dbPath)};
+           const dir = ${JSON.stringify(tmp.dbPath)};
+           const evidence = ${JSON.stringify(evidence)};
+           const file = (name, frameworkEvidence) => ({
+             id: 'File:src/' + name, label: 'File',
+             properties: { name, filePath: 'src/' + name, frameworkEvidence }
+           });
+           ${body}`,
+        ],
+        {
+          cwd: fileURLToPath(new URL('../..', import.meta.url)),
+          encoding: 'utf8',
+          timeout: 30_000,
+        },
+      );
+    const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+    try {
+      // Separate writers guarantee a real disk reload on Windows too, where a
+      // same-process native close/reopen can retain the old file lock.
+      runChild(`
+        await adapter.initLbug(dbPath);
+        try {
+          const graph = createKnowledgeGraph();
+          for (const name of ['copy.tsx', 'clear.tsx', 'keep.tsx']) {
+            graph.addNode(file(name, evidence));
+          }
+          graph.addNode(file('no-facts.tsx', ${JSON.stringify(emptyFacts)}));
+          await adapter.loadGraphToLbug(graph, dir, dir, undefined, undefined, undefined, 'none');
+          for (const name of ['create.tsx', 'merge.tsx', 'omit.tsx', 'empty.tsx']) {
+            const node = file(name, evidence);
+            assert.equal(await adapter.insertNodeToLbug('File', { id: node.id, ...node.properties }), true);
+          }
+        } finally {
+          await adapter.closeLbug();
+        }
+      `);
+      runChild(`
+        const nodes = [
+          file('merge.tsx', ${JSON.stringify(replacement)}),
+          file('omit.tsx', undefined),
+          file('empty.tsx', '')
+        ];
+        assert.deepEqual(await adapter.batchInsertNodesToLbug(nodes.map(node => ({
+          label: node.label, properties: { id: node.id, ...node.properties }
+        })), dbPath), { inserted: 3, failed: 0 });
+      `);
+      await adapter.initLbug(dbPath);
+      expect(
+        await adapter.executeQuery("CALL table_info('File') RETURN name, type"),
+      ).toContainEqual({ name: 'frameworkEvidence', type: 'STRING' });
+      expect(
+        await adapter.executeQuery("CALL table_info('Function') RETURN name, type"),
+      ).not.toContainEqual(expect.objectContaining({ name: 'frameworkEvidence' }));
+      expect(
+        await adapter.executePrepared(
+          'MATCH (f:File) WHERE f.id IN $fileIds ' +
+            'RETURN f.id AS fileId, f.frameworkEvidence AS frameworkEvidence ORDER BY fileId',
+          { fileIds: ['File:src/empty.tsx', 'File:src/copy.tsx', 'File:src/missing.tsx'] },
+        ),
+      ).toEqual([
+        { fileId: 'File:src/copy.tsx', frameworkEvidence: evidence },
+        { fileId: 'File:src/empty.tsx', frameworkEvidence: null },
+      ]);
+      const readEvidence = async () =>
+        Object.fromEntries(
+          (
+            await adapter.executeQuery(
+              'MATCH (n:File) RETURN n.name AS name, n.frameworkEvidence AS frameworkEvidence',
+            )
+          ).map((row) => [row.name, row.frameworkEvidence]),
+        );
+      expect(await readEvidence()).toEqual({
+        'copy.tsx': evidence,
+        'clear.tsx': evidence,
+        'keep.tsx': evidence,
+        'no-facts.tsx': emptyFacts,
+        'create.tsx': evidence,
+        'merge.tsx': replacement,
+        'omit.tsx': null,
+        'empty.tsx': null,
+      });
+
+      const { buildGraph } = await import('../../src/server/api.js');
+      const reloaded = JSON.parse(JSON.stringify(await buildGraph()));
+      expect(
+        reloaded.nodes.find((node) => node.id === 'File:src/copy.tsx').properties,
+      ).toMatchObject({ frameworkEvidence: evidence });
+      expect(
+        reloaded.nodes.find((node) => node.id === 'File:src/empty.tsx').properties,
+      ).not.toHaveProperty('frameworkEvidence');
+
+      const { createKnowledgeGraph } = await import('../../src/core/graph/graph.js');
+      const { extractChangedSubgraph } =
+        await import('../../src/core/incremental/subgraph-extract.js');
+      const current = createKnowledgeGraph();
+      for (const [name, frameworkEvidence] of [
+        ['copy.tsx', replacement],
+        ['clear.tsx', undefined],
+        ['keep.tsx', evidence],
+      ] as const) {
+        current.addNode({
+          id: `File:src/${name}`,
+          label: 'File',
+          properties: { name, filePath: `src/${name}`, frameworkEvidence },
+        });
+      }
+      const written = new Set(['src/copy.tsx', 'src/clear.tsx', 'src/create.tsx']);
+      await adapter.deleteNodesForFiles([...written]);
+      await adapter.loadGraphToLbug(
+        extractChangedSubgraph(current, written),
+        tmp.dbPath,
+        tmp.dbPath,
+        undefined,
+        undefined,
+        undefined,
+        'none',
+      );
+      expect(await readEvidence()).toEqual({
+        'copy.tsx': replacement,
+        'clear.tsx': null,
+        'keep.tsx': evidence,
+        'no-facts.tsx': emptyFacts,
+        'merge.tsx': replacement,
+        'omit.tsx': null,
+        'empty.tsx': null,
+      });
+    } finally {
+      await adapter.closeLbug();
+      await tmp.cleanup();
+    }
+  }, 120_000);
+});

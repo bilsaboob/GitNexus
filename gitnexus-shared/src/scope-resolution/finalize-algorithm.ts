@@ -826,6 +826,7 @@ function makeEdgeDrafts(
   if (parsed.kind === 'dynamic-unresolved') {
     const base: ImportEdge = {
       localName: parsed.localName,
+      ...(parsed.supplemental ? { supplemental: true } : {}),
       ...(parsed.atRange !== undefined ? { atRange: parsed.atRange } : {}),
       targetFile: null,
       targetExportedName: '',
@@ -854,6 +855,7 @@ function makeEdgeDrafts(
   if (targetFile === null) {
     const base: ImportEdge = {
       localName: extractLocalName(parsed),
+      ...(parsed.supplemental ? { supplemental: true } : {}),
       ...(parsed.atRange !== undefined ? { atRange: parsed.atRange } : {}),
       targetFile: null,
       targetExportedName: extractExportedName(parsed),
@@ -902,6 +904,7 @@ function makeEdgeDrafts(
       targetFiles: targetFile,
       via: {
         localName: extractLocalName(parsed),
+        ...(parsed.supplemental ? { supplemental: true } : {}),
         ...(parsed.atRange !== undefined ? { atRange: parsed.atRange } : {}),
         targetFile: null,
         targetExportedName: extractExportedName(parsed),
@@ -915,6 +918,7 @@ function makeEdgeDrafts(
   return targetFiles.map((tf) => {
     const base: ImportEdge = {
       localName: extractLocalName(parsed),
+      ...(parsed.supplemental ? { supplemental: true } : {}),
       ...(parsed.atRange !== undefined ? { atRange: parsed.atRange } : {}),
       targetFile: tf,
       ...(parsed.nameFilters === undefined ? {} : { nameFilters: parsed.nameFilters }),
@@ -976,13 +980,15 @@ function typeOnlyFor(parsed: ParsedImport): { typeOnly?: true } {
  * location used to select the owning import claim.
  */
 function carriedPresenceFlags(
-  edge: Pick<ImportEdge, 'typeOnly' | 'runsOnlyWhenCalled' | 'atRange'>,
+  edge: Pick<ImportEdge, 'typeOnly' | 'runsOnlyWhenCalled' | 'atRange' | 'supplemental'>,
 ): {
   typeOnly?: true;
   runsOnlyWhenCalled?: true;
   atRange?: ImportEdge['atRange'];
+  supplemental?: true;
 } {
   return {
+    ...(edge.supplemental ? { supplemental: true } : {}),
     ...(edge.typeOnly === true ? { typeOnly: true } : {}),
     ...(edge.runsOnlyWhenCalled === true ? { runsOnlyWhenCalled: true } : {}),
     ...(edge.atRange !== undefined ? { atRange: edge.atRange } : {}),
@@ -1061,6 +1067,7 @@ function finalizeExportDependency(
     ...(inherited ? { targetDefId: inherited.def.nodeId } : {}),
     ...(named && inherited === undefined ? { linkStatus: 'unresolved' as const } : {}),
     ...(inherited?.typeOnly ? { typeOnly: true } : {}),
+    ...(inherited?.supplemental ? { supplemental: true } : {}),
   };
 }
 
@@ -1086,6 +1093,7 @@ function finalizePublishedImport(
       targetModule.moduleScope,
     targetDefId: published.def.nodeId,
     ...(published.typeOnly ? { typeOnly: true } : {}),
+    ...(published.supplemental ? { supplemental: true } : {}),
     ...(via === undefined ? {} : { transitiveVia: via }),
     ...(namespaceTarget === undefined
       ? {}

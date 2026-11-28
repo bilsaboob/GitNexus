@@ -1154,6 +1154,7 @@ function pass3CollectImports(
         : (provider.importOwningScope?.(parsed, innermost, scopeTree) ?? inScopeId));
     parsedImports.push({
       ...parsed,
+      ...(match['@import.supplemental']?.text === 'true' ? { supplemental: true } : {}),
       atRange: parsed.atRange ?? anchor.range,
       ...(owner !== undefined ? { declaredAtScope: owner } : {}),
       ...(deferred ? { runsOnlyWhenCalled: true } : {}),
@@ -1654,6 +1655,8 @@ const CALLABLE_FLOW_KINDS = [
   'load',
   'formal',
   'argument',
+  'return',
+  'result',
   'invoke',
 ] as const;
 
@@ -1754,9 +1757,29 @@ function pass6CollectCallableFlows(
           callSite: anchor.range,
           parameterIndex,
           source,
+          ...(match['@callable-flow.supplemental']?.text === 'true' ? { supplemental: true } : {}),
           ...(nonEmpty(match['@callable-flow.direct-callee-name']?.text)
             ? { directCalleeName: match['@callable-flow.direct-callee-name']!.text }
             : {}),
+        });
+        break;
+      }
+      case 'return': {
+        const owner = match['@callable-flow.owner'];
+        const source = callableFlowOperand(match, 'source', positionIndex, filePath);
+        if (owner === undefined || !nonEmpty(owner.text) || source === undefined) continue;
+        out.push({ kind, ownerName: owner.text, ownerRange: owner.range, source });
+        break;
+      }
+      case 'result': {
+        const callee = callableFlowOperand(match, 'callee', positionIndex, filePath);
+        if (callee === undefined) continue;
+        const arity = parseNonNegativeInt(match['@callable-flow.arity']?.text);
+        out.push({
+          kind,
+          callSite: anchor.range,
+          callee,
+          ...(arity !== undefined ? { arity } : {}),
         });
         break;
       }
@@ -1875,14 +1898,13 @@ function callableFlowExpectedSignature(
   };
 }
 
-function parseCallableOperandKind(
-  text: string | undefined,
-): 'binding' | 'callable-designator' | 'bound-member' | 'anonymous-callable' | undefined {
+function parseCallableOperandKind(text: string | undefined): CallableFlowOperand['expressionKind'] {
   switch (text) {
     case 'binding':
     case 'callable-designator':
     case 'bound-member':
     case 'anonymous-callable':
+    case 'call-result':
       return text;
     default:
       return undefined;

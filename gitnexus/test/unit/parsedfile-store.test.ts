@@ -252,6 +252,40 @@ describe('parsedfile-store', () => {
     }
   });
 
+  it('round-trips callable return summaries and distinct produced-value cells', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'pfstore-'));
+    try {
+      const atRange = { startLine: 3, startCol: 2, endLine: 3, endCol: 11 };
+      const source = {
+        name: 'target',
+        inScope: 'scope:factory',
+        atRange,
+        indirection: 0,
+        addressOf: false,
+        expressionKind: 'binding',
+      };
+      const pf = makeStoreEntry('flow.ts', {
+        callableFlowSites: [
+          { kind: 'return', ownerName: 'factory', ownerRange: atRange, source },
+          { kind: 'result', callSite: atRange, callee: { ...source, name: 'factory' }, arity: 0 },
+          {
+            kind: 'invoke',
+            callSite: { ...atRange, endCol: 13 },
+            inScope: source.inScope,
+            callee: { ...source, name: '<call-result>', expressionKind: 'call-result' },
+            invocationKind: 'indirect',
+            arity: 0,
+          },
+        ],
+      });
+      await persistParsedFileChunk(dir, 'returns', [pf]);
+      const loaded = await loadParsedFilesForPaths(dir, new Set(['flow.ts']));
+      expect(loaded.get('flow.ts')?.callableFlowSites).toEqual(pf.callableFlowSites);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('round-trips exact call-result assignment identities', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'pfstore-'));
     try {

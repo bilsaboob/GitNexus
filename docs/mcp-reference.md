@@ -285,6 +285,72 @@ processes:
   - name: RegistrationFlow (step 3/5)
 ```
 
+### Source-backed framework evidence
+
+When an index contains supported framework annotations, `context.symbol` and
+returned `query.process_symbols` / `query.definitions` rows can include an optional
+`frameworkEvidence` object. The existing CLI commands return the same enrichment;
+no new tool or flag is required. Existing response fields, ranking algorithms,
+reference categories, and limits are retained.
+
+TypeScript/TSX annotations recognize canonical `solid-js`, `solid-js/store`,
+`solid-js/web`, and reviewed `@fst/components-fst-solid` imports, including named,
+namespace, and immutable local aliases. Supported contracts include signal/setter
+pairs, store reads/writes, effects, explicit dependencies, cleanup/mount registration,
+resources, owners/roots, contexts, Solid control-flow components, FST component
+renderers/metadata, local State/Form/Scope families, scoped lookup operations,
+declared lifecycle hooks, Form fields, and borrowed field bindings.
+
+FST qualification follows its public `app/*` paths and the reviewed `app` barrel,
+not nonexistent aliases such as `@fst/components-fst-solid/component`. Only actual
+runtime exports qualify: the app barrel does not expose Form/Scope, `Field` is a
+type, and the wrapped `solid-js/web` exports only Dynamic, Portal, render, and
+renderToString. The core and store wrappers are also recognized.
+
+Analysis shares the existing scope-query traversal and worker/cache flow. It does
+not add another AST or whole-graph pass. Local inference budgets remain bounded;
+exhaustion retains other observations and reports diagnostic counts instead of
+rejecting the file. Existing import/export and inheritance indexes can add
+workspace-qualified origins through barrels and imported application subclasses.
+Cross-file conclusions are recomputed when cached captures are reused. Dynamic
+runtime module identity and transitive runtime reactive dependencies are not
+inferred. These contracts are not exhaustive framework/runtime coverage.
+
+The envelope has `version: 1`, `coordinateEncoding: "utf16"`,
+`coverage: "file-local"`, `truncated`, and `facts`. Each fact carries a `kind`
+(`role`, `property`, or `relation`), a namespaced `term`, `subject`, source `range`,
+and import `provenance` (`module` and `name`), with optional `value` or `target`.
+Ranges use 1-based lines and 0-based UTF-16 columns, with exclusive end columns.
+They refer to indexed source, not necessarily the current checkout.
+
+Workspace enrichment may additionally include `resolution: "workspace"`, and
+references may carry `filePath`, `nodeId`, and an explicit resolution state. A
+resolved declaration target is separate from the original use-site occurrence.
+Qualified receiver/return targets use the `typescript.*` namespace and supplement
+legacy heuristic edges; traversal is not silently switched to a strict-only graph.
+
+Optional `diagnostics` explain unresolved provenance, unsupported handle shapes,
+analysis budgets, or response limits. An unfamiliar individual fact does not hide
+valid siblings: its original JSON is retained in `unparsedFacts` as source text,
+not promoted to a proven symbol identity. Augmentation preserves existing stored
+records and extension fields, including records a reader cannot interpret.
+
+Only the selected files are read, by exact File IDs. File results include file-local
+facts; symbol results include facts whose occurrence, subject, or target lies within
+the symbol's displayed line span. Symbols do not expose column bounds, so this is
+line-local relevance, not an exact ownership assertion for same-line declarations.
+Each row returns at most 64 facts in stored order; `truncated: true` preserves
+ingestion truncation and reports additional response capping.
+Facts beyond a response limit remain on the indexed File row.
+
+Missing columns in older indexes, absent or unreadable envelopes, unavailable reads,
+unknown symbol spans, and empty non-truncated scoped fact sets omit the field. Omission is not
+proof that framework behavior is absent. A truncated envelope is retained even
+when no facts could safely be emitted. Diagnostics and uninterpreted source records
+can also be returned without qualified facts. Lifecycle registrations do not become
+`CALLS` edges. Separately, proven returned-callable and receiver targets can augment
+normal call edges; existing alternatives are not removed to enforce stricter analysis.
+
 ### Detect Changes (Pre-Commit)
 
 ```

@@ -1,0 +1,73 @@
+{
+  "description": "Selected source-only contracts shared with Graphify native annotations; not exhaustive rule parity.",
+  "cases": [
+    {
+      "name": "delayed-watch-arguments",
+      "source": "import { onChangeDelayed } from '@fst/components-fst-solid/app/state';\nconst value = () => 1;\nfunction callback() {}\nonChangeDelayed(100, [value], callback);",
+      "expected": [
+        { "term": "fst-solid.registration-kind", "value": "explicit-delayed-dependency-watch" },
+        { "term": "fst-solid.callback", "target": "callback" },
+        { "term": "fst-solid.observes", "target": "value" }
+      ]
+    },
+    {
+      "name": "creation-is-not-lookup",
+      "source": "import { State } from '@fst/components-fst-solid/app/state';\nclass Draft extends State {}\nconst standalone = Draft.new();\nconst scoped = Draft.newScoped();\nconst global = Draft.useGlobal();",
+      "expected": [
+        { "term": "fst-solid.lifetime-operation", "value": "create-standalone" },
+        { "term": "fst-solid.lifetime-operation", "value": "create-scoped" },
+        { "term": "fst-solid.lifetime-operation", "value": "reuse-or-create-global" }
+      ],
+      "absent": ["fst-solid.lookup-policy"]
+    },
+    {
+      "name": "lookup-family-policies",
+      "source": "import { State } from '@fst/components-fst-solid/app/state';\nimport { Scope } from '@fst/components-fst-solid/app/scope';\nclass Draft extends State {}\nclass Local extends Scope {}\nconst draft = Draft.use();\nconst scope = Local.use();",
+      "expected": [
+        { "term": "fst-solid.lookup-policy", "value": "scoped-with-global-fallback" },
+        { "term": "fst-solid.lookup-policy", "value": "scoped-only" }
+      ]
+    },
+    {
+      "name": "borrowed-binding-is-not-disposal",
+      "source": "import { field } from '@fst/components-fst-solid/app/field';\nimport { useFieldBinding } from '@fst/components-fst-solid/app/fieldBinding';\nconst title = field('');\nconst binding = useFieldBinding(() => title);",
+      "expected": [
+        { "term": "fst-solid.field" },
+        { "term": "fst-solid.field-binding" },
+        { "term": "fst-solid.ownership", "value": "borrowed-no-disposal" }
+      ]
+    },
+    {
+      "name": "field-undefined-dispatch",
+      "source": "import { field } from '@fst/components-fst-solid/app/field';\nexport function setup(candidate: unknown) {\n  const local = field('');\n  local(undefined); local('changed'); local(candidate);\n}",
+      "expected": [
+        { "term": "fst-solid.field-operation", "value": "read" },
+        { "term": "fst-solid.field-operation", "value": "write-request" },
+        { "term": "fst-solid.field-operation", "value": "conditional-read-or-write-request" }
+      ]
+    },
+    {
+      "name": "signal-handles-and-occurrences",
+      "source": "import { createSignal } from 'solid-js';\nexport function setup() {\n  const [read, write] = createSignal(0);\n  read(); write(1);\n}",
+      "expected": [
+        { "term": "solid.setter-for", "target": "read" },
+        { "term": "solid.reads", "graphifyTerm": "solid.signal-read", "target": "read" },
+        { "term": "solid.writes", "graphifyTerm": "solid.signal-write" }
+      ]
+    },
+    {
+      "name": "distinct-cleanup-lifetimes",
+      "source": "import { onCleanup } from '@fst/components-fst-solid/solid-js';\nimport { onComponentCleanup } from '@fst/components-fst-solid/app/component';\nfunction cleanup() {}\nfunction wrapperCleanup() {}\nexport function setup() { onCleanup(cleanup); onComponentCleanup(wrapperCleanup); }",
+      "expected": [
+        { "term": "solid.registration-kind", "graphifyTerm": "fst-solid.registration-kind", "value": "solid.content-or-effect-cleanup" },
+        { "term": "fst-solid.registration-kind", "value": "fst.wrapper-cleanup" }
+      ]
+    },
+    {
+      "name": "type-only-is-not-runtime-provenance",
+      "source": "import type { component } from '@fst/components-fst-solid/app/component';\nconst View = component(() => null);",
+      "expected": [],
+      "absent": ["fst-solid.component"]
+    }
+  ]
+}

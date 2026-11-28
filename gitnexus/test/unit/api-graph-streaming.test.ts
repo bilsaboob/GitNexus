@@ -78,6 +78,148 @@ describe('graph relationship reason contract', () => {
   );
 });
 
+describe('File framework evidence readback', () => {
+  it.each([false, true])(
+    'preserves File-only evidence with includeContent=%s',
+    async (includeContent) => {
+      vi.clearAllMocks();
+      const frameworkEvidence = '{"version":1,"facts":[{"kind":"cleanup"}]}';
+      const rowsFor = (query: string) => {
+        if (query.includes('MATCH (n:`File`)')) {
+          expect(query).toContain('n.frameworkEvidence AS frameworkEvidence');
+          return [
+            { id: 'File:app.tsx', name: 'app.tsx', filePath: 'app.tsx', frameworkEvidence },
+            {
+              id: 'File:plain.ts',
+              name: 'plain.ts',
+              filePath: 'plain.ts',
+              frameworkEvidence: null,
+            },
+          ];
+        }
+        if (query.includes('MATCH (n:`Function`)')) {
+          expect(query).not.toContain('frameworkEvidence');
+          return [
+            { id: 'Function:app.tsx:main', name: 'main', filePath: 'app.tsx', frameworkEvidence },
+          ];
+        }
+        return [];
+      };
+      lbugMocks.executeQuery.mockImplementation(async (query: string) => rowsFor(query));
+      lbugMocks.streamQuery.mockImplementation(async (query: string, onRow) => {
+        const rows = rowsFor(query);
+        for (const row of rows) await onRow(row);
+        return rows.length;
+      });
+      const buffered = JSON.parse(JSON.stringify(await buildGraph(includeContent)));
+      const writes: string[] = [];
+      await streamGraphNdjson(
+        createMockResponse((chunk) => {
+          writes.push(chunk);
+          return true;
+        }),
+        includeContent,
+      );
+      const streamed = writes.map((chunk) => JSON.parse(chunk).data);
+      expect(streamed).toEqual(buffered.nodes);
+      expect(
+        buffered.nodes.find((node) => node.id === 'File:app.tsx').properties.frameworkEvidence,
+      ).toBe(frameworkEvidence);
+      for (const id of ['File:plain.ts', 'Function:app.tsx:main']) {
+        expect(buffered.nodes.find((node) => node.id === id).properties).not.toHaveProperty(
+          'frameworkEvidence',
+        );
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'keeps legacy File nodes without evidence with includeContent=%s',
+    async (includeContent) => {
+      vi.clearAllMocks();
+      const rowsFor = (query: string) => {
+        if (!query.includes('MATCH (n:`File`)')) return [];
+        if (query.includes('n.frameworkEvidence')) {
+          throw new Error('Binder exception: Cannot find property frameworkEvidence for n.');
+        }
+        expect(query.includes('n.content AS content')).toBe(includeContent);
+        return ['app.tsx', 'plain.ts'].map((name) => ({
+          id: `File:${name}`,
+          name,
+          filePath: name,
+          ...(includeContent ? { content: `// ${name}` } : {}),
+        }));
+      };
+      lbugMocks.executeQuery.mockImplementation(async (query: string) => rowsFor(query));
+      lbugMocks.streamQuery.mockImplementation(async (query: string, onRow) => {
+        const rows = rowsFor(query);
+        for (const row of rows) await onRow(row);
+        return rows.length;
+      });
+
+      const buffered = JSON.parse(JSON.stringify(await buildGraph(includeContent)));
+      const writes: string[] = [];
+      await streamGraphNdjson(
+        createMockResponse((chunk) => {
+          writes.push(chunk);
+          return true;
+        }),
+        includeContent,
+      );
+      expect(buffered.nodes).toEqual(
+        ['app.tsx', 'plain.ts'].map((name) => ({
+          id: `File:${name}`,
+          label: 'File',
+          properties: {
+            name,
+            filePath: name,
+            ...(includeContent ? { content: `// ${name}` } : {}),
+          },
+        })),
+      );
+      expect(writes.map((chunk) => JSON.parse(chunk))).toEqual(
+        buffered.nodes.map((data) => ({ type: 'node', data })),
+      );
+      for (const mock of [lbugMocks.executeQuery, lbugMocks.streamQuery]) {
+        expect(
+          mock.mock.calls.filter(([query]) => query.includes('MATCH (n:`File`)')),
+        ).toHaveLength(2);
+      }
+    },
+  );
+
+  it.each([
+    'Binder exception: Cannot find property content for n.',
+    'Binder exception: Cannot find property frameworkEvidenceExtra for n.',
+    'Runtime exception: Cannot find property frameworkEvidence for n.',
+    'database unavailable',
+  ])('does not retry unrelated File errors: %s', async (message) => {
+    vi.clearAllMocks();
+    const error = new Error(message);
+    lbugMocks.executeQuery.mockRejectedValue(error);
+    lbugMocks.streamQuery.mockRejectedValue(error);
+    await expect(buildGraph()).rejects.toBe(error);
+    const response = createMockResponse();
+    await expect(streamGraphNdjson(response)).rejects.toBe(error);
+    expect(response.write).not.toHaveBeenCalled();
+    expect(lbugMocks.executeQuery).toHaveBeenCalledTimes(1);
+    expect(lbugMocks.streamQuery).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry File streaming after a row has already started', async () => {
+    vi.clearAllMocks();
+    const error = new Error('Binder exception: Cannot find property frameworkEvidence for n.');
+    lbugMocks.streamQuery.mockImplementation(async (_query, onRow) => {
+      await onRow({ id: 'File:app.tsx', name: 'app.tsx', filePath: 'app.tsx' });
+      throw error;
+    });
+    const response = createMockResponse();
+    await expect(streamGraphNdjson(response)).rejects.toBe(error);
+    expect(response.write).toHaveBeenCalledTimes(1);
+    expect(lbugMocks.streamQuery).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('streamGraphNdjson', () => {
   beforeEach(() => {
     vi.clearAllMocks();

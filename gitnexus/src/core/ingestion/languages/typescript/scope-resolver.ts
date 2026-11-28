@@ -28,6 +28,13 @@ import {
   typescriptModuleExports,
 } from './module-exports.js';
 import { isCommonJsExportAssignment } from './cjs-export-receiver.js';
+import { capturedFrameworkFileProperties } from './module-kind.js';
+import {
+  resolveTypeScriptFrameworkFile,
+  releaseTypeScriptFrameworkResolution,
+} from './framework-resolution.js';
+import { createTypeScriptPropertyDispatchEvidence } from './property-dispatch-evidence.js';
+import { createTypeScriptSupplementalTargetClassifier } from './supplemental-callable-targets.js';
 import { loadTsconfigIndex, type TsconfigIndex } from './tsconfig.js';
 import { loadNodeWorkspacePackages, type NodeWorkspacePackages } from './workspace-packages.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
@@ -130,6 +137,12 @@ const typescriptScopeResolver: ScopeResolver = {
     buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
+  fileProperties: capturedFrameworkFileProperties,
+  resolvedFileProperties: resolveTypeScriptFrameworkFile,
+  releaseResolvedFileProperties: releaseTypeScriptFrameworkResolution,
+  supplementalReceiverEvidence: { namespace: 'typescript' },
+  createSupplementalTargetClassifier: createTypeScriptSupplementalTargetClassifier,
+  propertyDispatchEvidence: createTypeScriptPropertyDispatchEvidence,
 
   // TypeScript uses `super` for super-class dispatch as a plain
   // identifier or as `super()` in constructors. Match both — `super`

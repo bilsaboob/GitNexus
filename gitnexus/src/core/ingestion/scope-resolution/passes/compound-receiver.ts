@@ -135,6 +135,8 @@ interface ResolveCompoundReceiverOptions {
    *  walk counts only when a member of the class being asked about declared
    *  it — see `hoistedMemberBinding`. */
   readonly hoistedTypeBindingsRequireOwner?: boolean;
+  /** Exact source-owned annotations used only by the supplemental owner guard. */
+  readonly declaredReturnTypeForMember?: (member: SymbolDefinition) => TypeRef | undefined;
   /** Authoritative method declarations from SemanticModel; no parallel symbol index. */
   readonly lookupOwnedMethods?: (
     ownerId: string,
@@ -744,7 +746,9 @@ function hoistedMemberBinding(
         if (member.parameterCount !== 0 || inherited.parameterCount !== 0) return null;
       }
     }
-    const exact = index.declaredReturnTypeByCallableId.get(member.nodeId);
+    const exact =
+      options?.declaredReturnTypeForMember?.(member) ??
+      index.declaredReturnTypeByCallableId.get(member.nodeId);
     if (exact !== undefined) return exact;
     declaration = member;
   }
@@ -907,6 +911,86 @@ export function foldReceiverChain(
     options.recordReceiverType?.(current.declaredType, current.def.nodeId);
   }
   return current.def;
+}
+
+/** Check source declarations as well as graph IDs, which may collapse overloads. */
+export function resolveOwnerQualifiedMember(
+  owner: string,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  lookup: (owner: string, name: string) => readonly SymbolDefinition[],
+): { def?: SymbolDefinition; resolution: 'resolved' | 'unresolved' | 'ambiguous' } {
+  let picked: SymbolDefinition | undefined;
+  let declaration: string | undefined;
+  const sameDeclaration = (member: SymbolDefinition): boolean => {
+    const range = member.declarationRange ?? scopes.defs.get(member.nodeId)?.declarationRange;
+    const key = `${member.nodeId}:${range?.startLine}:${range?.startCol}`;
+    if (declaration !== undefined && declaration !== key) return false;
+    declaration = key;
+    return true;
+  };
+  for (const member of lookup(owner, name)) {
+    if (!sameDeclaration(member)) return { resolution: 'ambiguous' };
+    picked = member;
+  }
+  for (const binding of index.classScopeByDefId.get(owner)?.bindings.get(name) ?? []) {
+    const member = binding.def;
+    if (member.ownerId !== owner || !['Method', 'Function', 'Constructor'].includes(member.type))
+      continue;
+    if (!sameDeclaration(member)) return { resolution: 'ambiguous' };
+  }
+  return picked === undefined
+    ? { resolution: 'unresolved' }
+    : { def: picked, resolution: 'resolved' };
+}
+
+/** An additive, owner-checked answer. Never replaces the legacy receiver fold. */
+export function resolveOwnerQualifiedReceiver(
+  chain: DecodedReceiverChain,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: ResolveCompoundReceiverOptions,
+): { def?: SymbolDefinition; resolution: 'resolved' | 'unresolved' | 'ambiguous' } {
+  if (chain.truncated || chain.steps.length > COMPOUND_RECEIVER_MAX_DEPTH) {
+    return { resolution: 'unresolved' };
+  }
+  // This supplement proves member returns, not heuristic free-call aliases.
+  // Keep those aliases available to the unchanged legacy cascade.
+  if (!/^[A-Za-z_$][\w$]*$/.test(chain.baseReceiverName)) {
+    return { resolution: 'unresolved' };
+  }
+  const base = findReceiverTypeBinding(inScope, chain.baseReceiverName, scopes, {
+    position: options.lookupPosition,
+  });
+  if (base?.source === 'assignment-inferred' || base?.source === 'decorator-unknown') {
+    return { resolution: 'unresolved' };
+  }
+  let grounded = true;
+  let ambiguous = false;
+  const lookup = options.lookupOwnedMethods;
+  if (lookup === undefined) return { resolution: 'unresolved' };
+  const def = foldReceiverChain(chain, inScope, scopes, index, {
+    ...options,
+    fieldFallback: false,
+    hoistedTypeBindingsRequireOwner: true,
+    // Do not read the legacy cache: it does not record whether a hit was a guess.
+    declaredReceiverOwners: undefined,
+    onNameFallback: () => {
+      grounded = false;
+    },
+    lookupOwnedMethods: (owner, name) => {
+      const member = resolveOwnerQualifiedMember(owner, name, scopes, index, lookup);
+      if (member.resolution === 'ambiguous') ambiguous = true;
+      return member.def === undefined ? [] : [member.def];
+    },
+  });
+  return ambiguous
+    ? { resolution: 'ambiguous' }
+    : def !== undefined && grounded
+      ? { def, resolution: 'resolved' }
+      : { resolution: 'unresolved' };
 }
 
 /** Where a fully folded receiver chain landed — see {@link foldReceiverChainPosition}. */

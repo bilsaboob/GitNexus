@@ -161,23 +161,38 @@ describe('streamed structural emit is set-identical to the whole-graph emit', ()
     expect(realOn.relationshipCount + manifest.totalRows).toBe(graphOff.relationshipCount);
   });
 
-  it('emits an identical node row set — nodes are never streamed', async () => {
-    const repoPath = path.join(tmpRoot, 'repo');
+  it.each([undefined, '', '{"version":1,"facts":[{"kind":"cleanup","name":"a,b"}]}'])(
+    'emits identical File metadata assigned after structural streaming: %s',
+    async (frameworkEvidence) => {
+      const repoPath = path.join(tmpRoot, 'repo');
 
-    const graphOff = createKnowledgeGraph();
-    buildFixture(graphOff);
-    const csvDirOff = path.join(tmpRoot, 'csv-off');
-    const resultOff = await streamAllCSVsToDisk(graphOff, repoPath, csvDirOff);
+      const graphOff = createKnowledgeGraph();
+      buildFixture(graphOff);
+      graphOff.getNode(`File:${FILE_PATH}`)!.properties.frameworkEvidence = frameworkEvidence;
+      const csvDirOff = path.join(tmpRoot, 'csv-off');
+      const resultOff = await streamAllCSVsToDisk(graphOff, repoPath, csvDirOff);
 
-    const realOn = createKnowledgeGraph();
-    const sink = new GraphEmitSink(realOn, path.join(tmpRoot, 'csv-sink'));
-    sink.beginStreaming();
-    buildFixture(sink);
-    sink.finalize();
-    const csvDirOn = path.join(tmpRoot, 'csv-on');
-    const resultOn = await streamAllCSVsToDisk(realOn, repoPath, csvDirOn);
+      const realOn = createKnowledgeGraph();
+      const sink = new GraphEmitSink(realOn, path.join(tmpRoot, 'csv-sink'));
+      sink.beginStreaming();
+      buildFixture(sink);
+      sink.finalize();
+      // Scope resolution can enrich a retained File after structural rows were emitted.
+      sink.getNode(`File:${FILE_PATH}`)!.properties.frameworkEvidence = frameworkEvidence;
+      const csvDirOn = path.join(tmpRoot, 'csv-on');
+      const resultOn = await streamAllCSVsToDisk(realOn, repoPath, csvDirOn);
 
-    expect(realOn.nodeCount).toBe(graphOff.nodeCount);
-    expect([...resultOn.nodeFiles.keys()].sort()).toEqual([...resultOff.nodeFiles.keys()].sort());
-  });
+      expect(realOn.nodeCount).toBe(graphOff.nodeCount);
+      expect([...resultOn.nodeFiles.keys()].sort()).toEqual([...resultOff.nodeFiles.keys()].sort());
+      const fileOff = await fsp.readFile(resultOff.nodeFiles.get('File')!.csvPath, 'utf8');
+      const fileOn = await fsp.readFile(resultOn.nodeFiles.get('File')!.csvPath, 'utf8');
+      expect(fileOn).toBe(fileOff);
+      expect(fileOn.split('\n')[0]).toBe('id,name,filePath,content,frameworkEvidence');
+      if (frameworkEvidence) {
+        expect(fileOn).toContain(`"${frameworkEvidence.replace(/"/g, '""')}"`);
+      } else {
+        expect(fileOn.split('\n')[1]).toMatch(/,$/);
+      }
+    },
+  );
 });

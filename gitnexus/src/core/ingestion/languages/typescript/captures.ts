@@ -26,7 +26,16 @@
  * immediate side-channel collection. Performs no I/O.
  */
 
-import { recordCommonJsModuleKind } from './module-kind.js';
+import {
+  recordCommonJsModuleKind,
+  recordFrameworkEvidence,
+  recordFrameworkCandidates,
+  recordPropertyDispatchCandidates,
+} from './module-kind.js';
+import { TypeScriptFrameworkCollector } from './framework-evidence.js';
+import { TypeScriptFrameworkCandidateCollector } from './framework-resolution.js';
+import { TypeScriptPropertyDispatchCollector } from './property-dispatch-evidence.js';
+import { TS_CALLABLE_RETURN_OPTIONS } from './callable-flow.js';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { synthesizeTsJsClassIdentity } from './class-identity.js';
 import {
@@ -128,6 +137,7 @@ const CALL_TAGS = [
 ] as const;
 
 const TS_CALLABLE_CAPTURE_OPTIONS = {
+  ...TS_CALLABLE_RETURN_OPTIONS,
   functionNodeTypes: new Set<string>(FUNCTION_NODE_TYPES),
   callNodeTypes: new Set(['call_expression']),
   parameterListNodeTypes: new Set(['formal_parameters', 'arguments']),
@@ -417,6 +427,16 @@ export function emitTsScopeCaptures(
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
   const exportEvidence = collectEsmExportEvidence(tree.rootNode, filePath);
   const out: CaptureMatch[] = [];
+  const frameworks = /\.(?:ts|tsx|mts|cts)$/i.test(filePath)
+    ? new TypeScriptFrameworkCollector()
+    : undefined;
+  const frameworkCandidates = frameworks
+    ? new TypeScriptFrameworkCandidateCollector(filePath)
+    : undefined;
+  const propertyDispatch = frameworks
+    ? new TypeScriptPropertyDispatchCollector(filePath)
+    : undefined;
+  const annotationFailures = { local: 0, provenance: 0, property: 0 };
 
   for (const m of rawMatches) {
     // Group captures by their tag name. Tree-sitter strips the leading
@@ -429,6 +449,30 @@ export function emitTsScopeCaptures(
       grouped[tag] = nodeToCapture(tag, c.node);
       groupedNodes[tag] = c.node;
     }
+    // Optional evidence must not turn an unsupported shape into a lost ParsedFile.
+    try {
+      frameworks?.capture(groupedNodes);
+    } catch {
+      annotationFailures.local++;
+    }
+    try {
+      frameworkCandidates?.capture(groupedNodes);
+    } catch {
+      annotationFailures.provenance++;
+    }
+    try {
+      propertyDispatch?.capture(groupedNodes);
+    } catch {
+      annotationFailures.property++;
+    }
+    if (
+      groupedNodes['@framework.binding'] ||
+      groupedNodes['@framework.mutation'] ||
+      groupedNodes['@framework.loop'] ||
+      groupedNodes['@framework.member'] ||
+      groupedNodes['@framework.suspension']
+    )
+      continue;
     if (Object.keys(grouped).length === 0) continue;
     synthesizeTsJsClassIdentity(grouped, groupedNodes);
 
@@ -774,6 +818,51 @@ export function emitTsScopeCaptures(
   // — the "found, zero callers" state this work exists to remove (#2729 F7).
   const validRequireCalls = synthesizeTsLocalImports(tree.rootNode, filePath, out);
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, validRequireCalls);
+
+  let evidence: string | undefined;
+  try {
+    evidence = frameworks?.finish();
+  } catch {
+    annotationFailures.local++;
+  }
+  try {
+    recordFrameworkCandidates(filePath, frameworkCandidates?.finish());
+  } catch {
+    annotationFailures.provenance++;
+  }
+  try {
+    recordPropertyDispatchCandidates(filePath, propertyDispatch?.finish());
+  } catch {
+    annotationFailures.property++;
+  }
+  if (annotationFailures.local || annotationFailures.provenance || annotationFailures.property) {
+    let retained: Record<string, unknown> = {
+      version: 1,
+      coordinateEncoding: 'utf16',
+      coverage: 'file-local',
+      truncated: false,
+      facts: [],
+    };
+    if (evidence) {
+      try {
+        retained = JSON.parse(evidence);
+      } catch {
+        retained.unparsedFacts = [evidence];
+      }
+    }
+    retained.diagnostics = [
+      ...(Array.isArray(retained.diagnostics) ? retained.diagnostics : []),
+      ...Object.entries(annotationFailures)
+        .filter(([, count]) => count > 0)
+        .map(([lane, count]) => ({
+          code: `${lane}-annotation-failed`,
+          count,
+          detail: 'Ordinary scope captures and other evidence lanes were retained.',
+        })),
+    ];
+    evidence = JSON.stringify(retained);
+  }
+  recordFrameworkEvidence(filePath, evidence);
 
   return out;
 }

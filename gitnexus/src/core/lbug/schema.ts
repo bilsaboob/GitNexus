@@ -30,6 +30,7 @@ CREATE NODE TABLE File (
   name STRING,
   filePath STRING,
   content STRING,
+  frameworkEvidence STRING,
   PRIMARY KEY (id)
 )`;
 

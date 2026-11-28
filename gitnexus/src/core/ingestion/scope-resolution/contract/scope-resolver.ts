@@ -306,6 +306,7 @@ import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ConversionRankFn } from '../passes/overload-narrowing.js';
 import type { HeritageTypeArgumentSink } from '../utils/generic-instantiation.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
+import type { PropertyDispatchEvidence } from '../passes/property-dispatch.js';
 
 /** A LinearizeStrategy receives the full ancestor map so C3-style
  *  algorithms (which need to merge each parent's MRO) can implement
@@ -788,6 +789,41 @@ export interface ScopeResolver {
    * (e.g., Java inner-class qualification).
    */
   populateOwners(parsed: ParsedFile): void;
+
+  /** Source-owned metadata, attached in the existing per-file extraction loop
+   * for fresh, worker and cached ParsedFiles alike. */
+  readonly fileProperties?: (parsed: ParsedFile) =>
+    | {
+        readonly frameworkEvidence?: string;
+      }
+    | undefined;
+
+  /** Add source-owned evidence using finalized indexes in an existing file loop. */
+  readonly resolvedFileProperties?: (
+    parsed: ParsedFile,
+    indexes: ScopeResolutionIndexes,
+    nodeLookup: GraphNodeLookup,
+    ctx: {
+      getParsedFile(filePath: string): ParsedFile | undefined;
+      resolveImportTarget(targetRaw: string, fromFile: string): string | null;
+    },
+  ) => { readonly frameworkEvidence?: string } | undefined;
+  readonly releaseResolvedFileProperties?: (indexes: ScopeResolutionIndexes) => void;
+
+  /** Supplemental precision never suppresses legacy receiver/dispatch edges. */
+  readonly supplementalReceiverEvidence?: { readonly namespace: string };
+  readonly createSupplementalTargetClassifier?: (
+    indexes: ScopeResolutionIndexes,
+    nodeLookup: GraphNodeLookup,
+  ) => (
+    filePath: string,
+    operand: import('gitnexus-shared').CallableFlowOperand,
+    targetId: string,
+  ) => boolean;
+  readonly propertyDispatchEvidence?: (
+    parsed: ParsedFile,
+    indexes: ScopeResolutionIndexes,
+  ) => PropertyDispatchEvidence | undefined;
 
   /**
    * Optional workspace-wide ownership reconciliation for languages whose

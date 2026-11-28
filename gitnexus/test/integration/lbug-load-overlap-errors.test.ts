@@ -149,7 +149,7 @@ describe('loadGraphToLbug overlap error paths (#2226 F1)', () => {
         const csvPath = path.join(dir, 'file.csv');
         await fs.writeFile(
           csvPath,
-          'id,name,filePath,content\n"File:src/u1.ts","u1.ts","src/u1.ts",""\n',
+          'id,name,filePath,content,frameworkEvidence\n"File:src/u1.ts","u1.ts","src/u1.ts","",\n',
         );
         onNodePhaseComplete?.(new Map([['File', { csvPath, rows: 1 }]]) as NodeFiles);
         throw new Error('simulated rel emit failure');
@@ -263,7 +263,7 @@ describe('loadGraphToLbug overlap error paths (#2226 F2)', () => {
           const csvPath = path.join(dir, 'file.csv');
           await fs.writeFile(
             csvPath,
-            'id,name,filePath,content\n"File:fts.ts","fts.ts","fts.ts","text"\n',
+            'id,name,filePath,content,frameworkEvidence\n"File:fts.ts","fts.ts","fts.ts","text",\n',
           );
           const nodeFiles = new Map([['File', { csvPath, rows: 1 }]]) as NodeFiles;
           onNodes?.(nodeFiles);
@@ -332,9 +332,9 @@ describe('graph write buffer exhaustion (#3526)', () => {
         const csvPath = path.join(dir, 'file.csv');
         await fs.writeFile(
           csvPath,
-          'id,name,filePath,content\n' +
-            `"File:${prefix}-a.ts","a.ts","${prefix}-a.ts",""\n` +
-            `"File:${prefix}-b.ts","b.ts","${prefix}-b.ts",""\n`,
+          'id,name,filePath,content,frameworkEvidence\n' +
+            `"File:${prefix}-a.ts","a.ts","${prefix}-a.ts","",\n` +
+            `"File:${prefix}-b.ts","b.ts","${prefix}-b.ts","",\n`,
         );
         const nodeFiles = new Map([['File', { csvPath, rows: 2 }]]) as NodeFiles;
         onNodes?.(nodeFiles);

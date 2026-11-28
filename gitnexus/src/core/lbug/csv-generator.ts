@@ -532,7 +532,7 @@ export const streamAllCSVsToDisk = async (
     // Create writers for every node type up-front
     const fileWriter = new BufferedCSVWriter(
       path.join(csvDir, 'file.csv'),
-      'id,name,filePath,content',
+      'id,name,filePath,content,frameworkEvidence',
     );
     const folderWriter = new BufferedCSVWriter(path.join(csvDir, 'folder.csv'), 'id,name,filePath');
     const codeElementHeader = 'id,name,filePath,startLine,endLine,isExported,content,description';
@@ -664,6 +664,7 @@ export const streamAllCSVsToDisk = async (
               escapeCSVField(node.properties.name || ''),
               escapeCSVField(node.properties.filePath || ''),
               escapeCSVField(content),
+              escapeCSVField(node.properties.frameworkEvidence),
             ].join(','),
           );
           break;

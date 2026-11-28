@@ -94,6 +94,30 @@ The same command runs product checks for Spring, persistence, rename, and fixtur
 
 Adding a language: register its `ScopeResolver` in `scope-resolution/pipeline/registry.ts` (`SCOPE_RESOLVERS`) and add the resolver test file — no workflow or config edit needed.
 
+## Framework contract checks
+
+`npm test -- test/unit/framework-shared-contracts.test.ts` checks selected
+Solid/FST behavioral contracts from
+`gitnexus/test/fixtures/framework-semantics/shared-contracts.json`. They assert
+dependency and callback targets, lifecycle policies, field dispatch, and signal
+relationships, not merely API-name recognition.
+
+The same fixtures can be checked against an existing Graphify checkout using its
+Python environment (from `gitnexus/`):
+
+```text
+<graphify-python> -B test/helpers/check-framework-contracts.py --graphify-source <graphify-checkout>
+```
+
+This optional comparison uses temporary source fixtures only; it does not build
+or change a user repository index and is not a runtime dependency. It establishes
+the listed shared contracts, not exhaustive parity with every Graphify rule.
+
+The additive-flow suites also compare enabled and disabled capability runs and
+require every legacy node/relationship, including edge IDs, reasons and
+confidence values, to remain present. Qualified targets and diagnostic evidence
+must supplement that baseline, never filter it.
+
 ## Cross-platform testing
 
 Windows and macOS CI runs only the platform-sensitive test subset (~50 files out of 373). The full suite runs on Ubuntu.

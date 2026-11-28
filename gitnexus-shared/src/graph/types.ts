@@ -75,6 +75,8 @@ export type NodeProperties = {
   isExported?: boolean;
   astFrameworkMultiplier?: number;
   astFrameworkReason?: string;
+  /** File-only serialized, versioned JSON of source-owned framework facts. */
+  frameworkEvidence?: string;
   // Community
   heuristicLabel?: string;
   cohesion?: number;

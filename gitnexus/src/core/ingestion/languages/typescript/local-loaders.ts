@@ -9,6 +9,7 @@ import {
 } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalTypeScriptName } from './identifiers.js';
+import { canonicalModuleExportName } from '../../utils/ecmascript-literals.js';
 
 const FUNCTION_TYPES = new Set([
   'function_declaration',
@@ -442,12 +443,14 @@ export function synthesizeTsLocalImports(
   root: SyntaxNode,
   filePath: string,
   out: CaptureMatch[],
+  includeNamespaceProjections = true,
 ): ReadonlyMap<number, ReadonlySet<string>> {
   const scopes = new Map<string, LexicalScope>();
   const scopesAt = new Map<string, LexicalScope>();
   const calls: LocatedNode[] = [];
   const writes: WriteSite[] = [];
   const bindingWrites: Array<LocatedNode & { readonly name: string }> = [];
+  const writtenBindings = new Map<LexicalScope, Set<string>>();
   // The operator is a literal token. Files without it need no per-node guard tracking.
   const narrowing = root.text.includes('instanceof')
     ? createInstanceofNarrowingCollector()
@@ -461,6 +464,7 @@ export function synthesizeTsLocalImports(
   const uninitializedVarClaims = new Set<NameClaim>();
   const declarations: LocatedNode[] = [];
   const equalsImports: LocatedNode[] = [];
+  const namespaceSources = new Map<LexicalScope, Map<string, string>>();
   const scopeTags = Object.entries(SCOPE_TAGS);
   for (let i = 0; i < out.length; i++) {
     for (const [tag, kind] of scopeTags) {
@@ -632,6 +636,11 @@ export function synthesizeTsLocalImports(
     const name = match['@import.alias']?.text ?? match['@import.name']?.text;
     const scope = scopesAt.get(rangeKey(anchor.range));
     if (!name || !scope) continue;
+    if (kind === 'namespace' && !match['@import.type-only'] && match['@import.source']) {
+      let sources = namespaceSources.get(scope);
+      if (sources === undefined) namespaceSources.set(scope, (sources = new Map()));
+      sources.set(name, match['@import.source'].text);
+    }
     scope.names.add(name);
     const claim: NameClaim = {
       name,
@@ -660,15 +669,18 @@ export function synthesizeTsLocalImports(
     for (const name of names) {
       const owner = bindingOwner(scope, name.text);
       if (name.text === 'require' && !owner) ambientLoaderWritten = true;
-      if (owner) bindingWrites.push({ node, scope: owner, name: name.text });
+      if (owner) {
+        bindingWrites.push({ node, scope: owner, name: name.text });
+        let names = writtenBindings.get(owner);
+        if (names === undefined) writtenBindings.set(owner, (names = new Set()));
+        names.add(name.text);
+      }
     }
   }
   narrowing?.emit(scopes.values(), filePath, out);
 
   const validRequireCalls = new Map<number, Set<string>>();
-  const declarationByValue = new Map(
-    declarations.map((entry) => [entry.node.childForFieldName('value')?.id, entry]),
-  );
+  const declarationByValue = new Map<number | undefined, LocatedNode>();
   const emit = (
     at: SyntaxNode,
     sourceNode: SyntaxNode,
@@ -679,6 +691,7 @@ export function synthesizeTsLocalImports(
     imported?: string,
     available?: ReturnType<typeof atEnd>,
     typeOnly = false,
+    supplemental = false,
   ) => {
     const match: Record<string, Capture> = {
       '@import.statement': nodeToCapture('@import.statement', at),
@@ -691,6 +704,8 @@ export function synthesizeTsLocalImports(
       ),
     };
     if (typeOnly) match['@import.type-only'] = syntheticCapture('@import.type-only', at, 'true');
+    if (supplemental)
+      match['@import.supplemental'] = syntheticCapture('@import.supplemental', at, 'true');
     if (name) {
       match['@import.alias'] = nodeToCapture('@import.alias', name);
       if (imported) match['@import.name'] = syntheticCapture('@import.name', name, imported);
@@ -723,6 +738,61 @@ export function synthesizeTsLocalImports(
     }
     out.push(match);
   };
+  // Reuse the declaration index walk: a runtime ESM namespace can be projected
+  // as a named import and, when exported, as an ordinary re-export alias.
+  for (const entry of declarations) {
+    const { node, scope } = entry;
+    const value = node.childForFieldName('value');
+    declarationByValue.set(value?.id, entry);
+    if (!includeNamespaceProjections) continue;
+    const pattern = node.childForFieldName('name');
+    if (
+      value?.type !== 'identifier' ||
+      pattern?.type !== 'object_pattern' ||
+      node.parent?.type !== 'lexical_declaration' ||
+      node.parent.childForFieldName('kind')?.text !== 'const'
+    )
+      continue;
+    const owner = bindingOwner(scope, value.text);
+    const source = owner && namespaceSources.get(owner)?.get(value.text);
+    if (source === undefined || (owner && writtenBindings.get(owner)?.has(value.text))) continue;
+    for (const field of pattern.namedChildren) {
+      const shorthand = field.type === 'shorthand_property_identifier_pattern';
+      const key = shorthand
+        ? field
+        : field.type === 'pair_pattern'
+          ? field.childForFieldName('key')
+          : null;
+      const local = shorthand ? field : field.childForFieldName('value');
+      if (
+        key === null ||
+        local === null ||
+        (!shorthand && local.type !== 'identifier') ||
+        ![
+          'property_identifier',
+          'identifier',
+          'string',
+          'shorthand_property_identifier_pattern',
+        ].includes(key.type) ||
+        writtenBindings.get(scope)?.has(local.text)
+      )
+        continue;
+      const imported = canonicalModuleExportName(key.text);
+      if (!imported) continue;
+      emit(node, value, source, 'named-alias', scope, local, imported, atEnd(node), false, true);
+      if (scope.kind === 'Module' && node.parent.parent?.type === 'export_statement') {
+        out.push({
+          '@import.statement': nodeToCapture('@import.statement', node),
+          '@import.kind': syntheticCapture('@import.kind', node, 'reexport-alias'),
+          '@import.source': syntheticCapture('@import.source', value, source),
+          '@import.name': syntheticCapture('@import.name', key, imported),
+          '@import.alias': nodeToCapture('@import.alias', local),
+          '@import.exports-only': syntheticCapture('@import.exports-only', node, 'true'),
+          '@import.supplemental': syntheticCapture('@import.supplemental', node, 'true'),
+        });
+      }
+    }
+  }
   for (const { node, scope } of calls) {
     const fn = node.childForFieldName('function');
     const requireCall = fn?.type === 'identifier' && fn.text === 'require';

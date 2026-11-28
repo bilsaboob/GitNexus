@@ -12,6 +12,7 @@ import type {
   CallableFlowSite,
   NodeLabel,
   ParsedFile,
+  Range,
   ScopeId,
   SymbolDefinition,
   TypeRef,
@@ -61,11 +62,13 @@ interface FileFact {
 interface FileInvoke {
   readonly filePath: string;
   readonly site: CallableFlowInvokeSite;
+  readonly supplementalOnly?: boolean;
 }
 
 export interface CallableValueFlowWarning {
   readonly language: string;
   readonly context: string;
+  readonly filePath?: string;
   readonly candidateCount: number;
   readonly cap: number;
 }
@@ -93,6 +96,14 @@ export interface EmitCallableValueFlowInput {
   readonly deferredIndirectSites?: ReadonlySet<string>;
   /** When set, skip a second `referenceSites` signature walk. */
   readonly callSignaturesBySite?: ReadonlyMap<string, CallableFlowExpectedSignature>;
+  /** Return-derived binding calls that must not defer ordinary resolution. */
+  readonly supplementalIndirectSites?: ReadonlySet<string>;
+  /** Provider-owned import/projection provenance; never a language check here. */
+  readonly isSupplementalTarget?: (
+    filePath: string,
+    operand: CallableFlowOperand,
+    targetId: string,
+  ) => boolean;
   /** `ScopeResolver.qualifiedTypeLookupSpelling` and its visibility filter, so a
    *  bound member (`f := p.Save`) types `p` the way receiver-bound calls do. */
   readonly qualifiedTypeLookupSpelling?: ScopeResolver['qualifiedTypeLookupSpelling'];
@@ -102,6 +113,9 @@ export interface EmitCallableValueFlowInput {
 export interface DeferredIndirectCollection {
   readonly sites: ReadonlySet<string>;
   readonly callSignaturesBySite: ReadonlyMap<string, CallableFlowExpectedSignature>;
+  readonly hasSupplementalInvokes: boolean;
+  readonly argumentSites: ReadonlySet<string>;
+  readonly supplementalSites: ReadonlySet<string>;
 }
 
 /** Position key shared with the existing free/reference skip-set contract. */
@@ -110,6 +124,17 @@ export function callableFlowSiteKey(
   range: { readonly startLine: number; readonly startCol: number },
 ): string {
   return `${filePath}:${range.startLine}:${range.startCol}`;
+}
+
+/** Nested calls can start at the same token; their produced values cannot. */
+function resultCellKey(filePath: string, range: Range): string {
+  return `result:${callableFlowSiteKey(filePath, range)}:${range.endLine}:${range.endCol}`;
+}
+
+function invokeKey(filePath: string, site: CallableFlowInvokeSite): string {
+  return site.callee.expressionKind === 'call-result'
+    ? resultCellKey(filePath, site.callSite)
+    : callableFlowSiteKey(filePath, site.callSite);
 }
 
 /**
@@ -130,23 +155,35 @@ export function collectDeferredIndirectCollection(
 ): DeferredIndirectCollection {
   const out = new Set<string>();
   const callSignaturesBySite = new Map<string, CallableFlowExpectedSignature>();
+  const argumentSites = new Set<string>();
+  const supplementalSites = new Set<string>();
+  let hasSupplementalInvokes = false;
   // Ordinary methods also produce formal/argument facts. Without an invoke
   // there is no indirect edge to resolve; indexing every direct call here kept
   // an otherwise unused signature object and position string per call (#3695).
   if (
     !parsedFiles.some((parsed) => parsed.callableFlowSites?.some((site) => site.kind === 'invoke'))
   ) {
-    return { sites: out, callSignaturesBySite };
+    return {
+      sites: out,
+      callSignaturesBySite,
+      hasSupplementalInvokes,
+      argumentSites,
+      supplementalSites,
+    };
   }
   const flowCells = new Set<string>();
+  const supplementalFlowCells = new Set<string>();
   if (scopes !== undefined) {
     for (const parsed of parsedFiles) {
       for (const site of parsed.callableFlowSites ?? []) {
         const operand = flowCellOperand(site);
         if (operand !== undefined) {
-          flowCells.add(
-            canonicalBindingKey(parsed.filePath, operand, scopes, site.kind !== 'store'),
-          );
+          const cells =
+            site.kind === 'copy' && site.source.expressionKind === 'call-result'
+              ? supplementalFlowCells
+              : flowCells;
+          cells.add(canonicalBindingKey(parsed.filePath, operand, scopes, site.kind !== 'store'));
         }
       }
     }
@@ -155,7 +192,13 @@ export function collectDeferredIndirectCollection(
     const invokeKeys = new Set<string>();
     const argumentKeys = new Set<string>();
     for (const site of parsed.callableFlowSites ?? []) {
-      if (site.kind === 'invoke')
+      if (site.kind === 'argument') {
+        argumentSites.add(callableFlowSiteKey(parsed.filePath, site.callSite));
+      }
+      if (site.kind === 'invoke' && site.callee.expressionKind === 'call-result') {
+        hasSupplementalInvokes = true;
+      }
+      if (site.kind === 'invoke' && site.callee.expressionKind !== 'call-result')
         invokeKeys.add(callableFlowSiteKey(parsed.filePath, site.callSite));
       if (site.kind === 'argument')
         argumentKeys.add(callableFlowSiteKey(parsed.filePath, site.callSite));
@@ -181,6 +224,9 @@ export function collectDeferredIndirectCollection(
     }
     for (const site of parsed.callableFlowSites ?? []) {
       if (site.kind !== 'invoke') continue;
+      // Supplementary returned-value calls must not defer the inner factory
+      // call, whose legacy position key may have the same start token.
+      if (site.callee.expressionKind === 'call-result') continue;
       const key = callableFlowSiteKey(parsed.filePath, site.callSite);
       if (!canonical.has(key)) continue;
       if (
@@ -190,11 +236,26 @@ export function collectDeferredIndirectCollection(
         flowCells.has(canonicalBindingKey(parsed.filePath, site.callee, scopes))
       ) {
         out.add(key);
+      } else if (
+        scopes !== undefined &&
+        supplementalFlowCells.has(canonicalBindingKey(parsed.filePath, site.callee, scopes))
+      ) {
+        supplementalSites.add(key);
+        hasSupplementalInvokes = true;
       }
     }
   }
-  if (out.size === 0) callSignaturesBySite.clear();
-  return { sites: out, callSignaturesBySite };
+  if (out.size === 0 && !hasSupplementalInvokes) {
+    callSignaturesBySite.clear();
+    argumentSites.clear();
+  }
+  return {
+    sites: out,
+    callSignaturesBySite,
+    hasSupplementalInvokes,
+    argumentSites,
+    supplementalSites,
+  };
 }
 
 function flowCellOperand(site: CallableFlowSite): CallableFlowOperand | undefined {
@@ -210,6 +271,8 @@ function flowCellOperand(site: CallableFlowSite): CallableFlowOperand | undefine
     case 'formal':
       return site.binding;
     case 'argument':
+    case 'return':
+    case 'result':
     case 'invoke':
       return undefined;
   }
@@ -218,23 +281,41 @@ function flowCellOperand(site: CallableFlowSite): CallableFlowOperand | undefine
 export function emitCallableValueFlow(input: EmitCallableValueFlowInput): CallableValueFlowResult {
   const facts: FileFact[] = [];
   const invokes: FileInvoke[] = [];
-  const canonicalInvokeKeys =
-    input.deferredIndirectSites ?? collectDeferredIndirectSites(input.parsedFiles, input.scopes);
+  const resultsBySite = new Map<string, Extract<CallableFlowSite, { kind: 'result' }>>();
+  let hasSupplementalFlow = input.isSupplementalTarget !== undefined;
+  let hasLegacyInvoke = false;
+  const collected =
+    input.deferredIndirectSites === undefined
+      ? collectDeferredIndirectCollection(input.parsedFiles, input.scopes)
+      : undefined;
+  const canonicalInvokeKeys = input.deferredIndirectSites ?? collected!.sites;
+  const supplementalInvokeKeys = input.supplementalIndirectSites ?? collected?.supplementalSites;
   let unmatchedInvokes = 0;
   for (const parsed of input.parsedFiles) {
     for (const site of parsed.callableFlowSites ?? []) {
       if (site.kind === 'invoke') {
         const key = callableFlowSiteKey(parsed.filePath, site.callSite);
-        if (canonicalInvokeKeys.has(key)) invokes.push({ filePath: parsed.filePath, site });
-        else unmatchedInvokes++;
+        const supplementalOnly =
+          site.callee.expressionKind === 'call-result' ||
+          (!canonicalInvokeKeys.has(key) && supplementalInvokeKeys?.has(key) === true);
+        if (supplementalOnly || canonicalInvokeKeys.has(key)) {
+          invokes.push({ filePath: parsed.filePath, site, supplementalOnly });
+          if (!supplementalOnly) hasLegacyInvoke = true;
+        } else unmatchedInvokes++;
       } else {
         facts.push({ filePath: parsed.filePath, site });
+        if (site.kind === 'return' || (site.kind === 'argument' && site.supplemental === true)) {
+          hasSupplementalFlow = true;
+        }
+        if (site.kind === 'result') {
+          resultsBySite.set(resultCellKey(parsed.filePath, site.callSite), site);
+        }
       }
     }
   }
-  // Facts propagate values only to the fixed set of canonical invokes. If it
+  // Facts propagate values only to observed canonical/supplementary invokes. If it
   // is empty, building whole-workspace callable indexes cannot emit an edge.
-  if (invokes.length === 0) {
+  if (invokes.length === 0 || (!hasLegacyInvoke && !hasSupplementalFlow)) {
     return { emitted: 0, resolvedInvokes: 0, ambiguousInvokes: 0, unmatchedInvokes, iterations: 0 };
   }
 
@@ -243,6 +324,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   const overflowedTargets = new Set<string>();
   const overflowedAddresses = new Set<string>();
   const overflowWarnings = new Map<string, CallableValueFlowWarning>();
+  const summarySeeds = new Map<CallableFlowSite, Target[]>();
   const rawGraphTargets = buildGraphTargetIndex(
     input.scopes,
     input.nodeLookup,
@@ -282,18 +364,28 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     }
   }
 
+  // Return-derived values have separate bounded cells. Overflow and budget
+  // exhaustion in this additive lane must not invalidate legacy candidates.
+  const supplementalPrefix = 'supplemental\0';
+  let supplementalWork = false;
+  const laneKey = (key: string, supplemental = supplementalWork): string =>
+    supplemental ? `${supplementalPrefix}${key}` : key;
   const warnOverflow = (
     key: string,
     count: number,
     context: string,
     cap = MAX_CALLABLE_VALUE_TARGETS,
+    filePath?: string,
   ): void => {
     if (overflowWarnings.has(key)) return;
     overflowWarnings.set(key, {
       language: input.language,
-      context,
+      context: key.includes(supplementalPrefix)
+        ? `supplemental-${context.replaceAll(supplementalPrefix, '')}`
+        : context,
       candidateCount: count,
       cap,
+      ...(filePath === undefined ? {} : { filePath }),
     });
   };
 
@@ -302,8 +394,10 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   // the finite inclusion worklist promised by the plan and avoids rescanning
   // every fact for every hop in a reverse-ordered copy chain.
   const workItems: Array<() => void> = [];
+  const supplementalWorkItems = new Set<number>();
   const watchers = new Map<string, Set<number>>();
   const queue: number[] = [];
+  const supplementalQueue: number[] = [];
   const queued = new Set<number>();
   let activeWorkItem: number | undefined;
   const dependencyKey = (kind: 'target' | 'address' | 'call', key: string): string =>
@@ -321,18 +415,29 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   const schedule = (id: number): void => {
     if (queued.has(id)) return;
     queued.add(id);
-    queue.push(id);
+    (supplementalWorkItems.has(id) ? supplementalQueue : queue).push(id);
   };
   const notify = (kind: 'target' | 'address' | 'call', key: string): void => {
     for (const id of watchers.get(dependencyKey(kind, key)) ?? []) schedule(id);
   };
-  const addWorkItem = (run: () => void): void => {
+  const addWorkItem = (run: () => void, supplemental = false): void => {
     const id = workItems.length;
     workItems.push(run);
+    if (supplemental) supplementalWorkItems.add(id);
     schedule(id);
   };
+  const addPropagationWorkItem = (run: () => void, supplementalOnly = false): void => {
+    if (!supplementalOnly) addWorkItem(run);
+    if (hasSupplementalFlow) addWorkItem(run, true);
+  };
 
-  const addTarget = (key: string, target: Target, context: string): boolean => {
+  const addTarget = (
+    key: string,
+    target: Target,
+    context: string,
+    supplemental = supplementalWork,
+  ): boolean => {
+    key = laneKey(key, supplemental);
     if (overflowedTargets.has(key)) return false;
     let bucket = targetsByBinding.get(key);
     if (bucket === undefined) {
@@ -354,6 +459,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   };
 
   const addAddress = (key: string, cell: string, context: string): boolean => {
+    key = laneKey(key);
     if (overflowedAddresses.has(key)) return false;
     let bucket = addressesByBinding.get(key);
     if (bucket === undefined) {
@@ -375,6 +481,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   };
 
   const markTargetOverflow = (key: string, context: string): boolean => {
+    key = laneKey(key);
     if (overflowedTargets.has(key)) return false;
     targetsByBinding.get(key)?.clear();
     overflowedTargets.add(key);
@@ -384,6 +491,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   };
 
   const markAddressOverflow = (key: string, context: string): boolean => {
+    key = laneKey(key);
     if (overflowedAddresses.has(key)) return false;
     addressesByBinding.get(key)?.clear();
     overflowedAddresses.add(key);
@@ -394,7 +502,9 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
 
   const readTargets = (
     key: string,
+    supplemental = supplementalWork,
   ): { readonly targets: ReadonlyMap<string, Target>; readonly overflow: boolean } => {
+    key = laneKey(key, supplemental);
     watch('target', key);
     return {
       targets: targetsByBinding.get(key) ?? new Map(),
@@ -404,11 +514,16 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
 
   const readAddresses = (
     key: string,
+    supplemental = supplementalWork,
   ): { readonly cells: ReadonlySet<string>; readonly overflow: boolean } => {
-    watch('address', key);
+    const ownKey = laneKey(key, supplemental);
+    watch('address', ownKey);
+    if (supplemental) watch('address', key);
+    const own = addressesByBinding.get(ownKey) ?? new Set<string>();
+    const legacy = supplemental ? addressesByBinding.get(key) : undefined;
     return {
-      cells: addressesByBinding.get(key) ?? new Set(),
-      overflow: overflowedAddresses.has(key),
+      cells: legacy === undefined ? own : new Set([...legacy, ...own]),
+      overflow: overflowedAddresses.has(ownKey) || (supplemental && overflowedAddresses.has(key)),
     };
   };
 
@@ -435,13 +550,14 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   const reachedCells = (
     filePath: string,
     operand: CallableFlowOperand,
+    supplemental = supplementalWork,
   ): { readonly layers: readonly ReadonlySet<string>[]; readonly overflow: boolean } => {
     const layers: ReadonlySet<string>[] = [new Set([bindingKey(filePath, operand)])];
     let current = layers[0]!;
     for (let depth = 0; depth < operand.indirection; depth++) {
       const next = new Set<string>();
       for (const cell of current) {
-        const addresses = readAddresses(cell);
+        const addresses = readAddresses(cell, supplemental);
         if (addresses.overflow) return { layers, overflow: true };
         for (const reached of addresses.cells) next.add(reached);
       }
@@ -455,8 +571,9 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   const operandTargets = (
     filePath: string,
     operand: CallableFlowOperand,
+    supplemental = supplementalWork,
   ): { readonly targets: Map<string, Target>; readonly overflow: boolean } => {
-    const reached = reachedCells(filePath, operand);
+    const reached = reachedCells(filePath, operand, supplemental);
     if (reached.overflow) return { targets: new Map(), overflow: true };
     const out = new Map<string, Target>();
     // A function-pointer binding already denotes its pointee. Explicit `*`
@@ -465,7 +582,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     // without treating the final function-designator dereference as a cell hop.
     for (const layer of reached.layers) {
       for (const cell of layer) {
-        const candidates = readTargets(cell);
+        const candidates = readTargets(cell, supplemental);
         if (candidates.overflow) return { targets: new Map(), overflow: true };
         for (const target of candidates.targets.values()) {
           out.set(target.id, target);
@@ -476,6 +593,16 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
       }
     }
     return { targets: out, overflow: false };
+  };
+  const combinedOperandTargets = (filePath: string, operand: CallableFlowOperand) => {
+    const legacy = operandTargets(filePath, operand, false);
+    const supplemental = operandTargets(filePath, operand, true);
+    const targets = new Map([...legacy.targets, ...supplemental.targets]);
+    return {
+      targets,
+      overflow:
+        legacy.overflow || supplemental.overflow || targets.size > MAX_CALLABLE_VALUE_TARGETS,
+    };
   };
 
   // Explicit seeds use lexical/qualified registries and contextual signature
@@ -501,6 +628,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   // Direct callable references used as argument/copy sources acquire lexical
   // targets. A nearest non-callable binding is a hard shadowing boundary.
   for (const fact of facts) {
+    if (fact.site.kind === 'result' && !hasSupplementalFlow) continue;
     const source = sourceOperand(fact.site);
     if (source === undefined) continue;
     const key = bindingKey(fact.filePath, source);
@@ -515,7 +643,20 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
       input.graph,
       !formalConstrainedBindings.has(key),
     )) {
-      addTarget(key, target, `binding:${key}`);
+      if (fact.site.kind === 'return' || fact.site.kind === 'result') {
+        // A newly observed return/callee must not seed its lexical binding as
+        // a value in unrelated legacy or supplemental calls.
+        let seeds = summarySeeds.get(fact.site);
+        if (seeds === undefined) summarySeeds.set(fact.site, (seeds = []));
+        seeds.push(target);
+      } else {
+        addTarget(
+          key,
+          target,
+          `binding:${key}`,
+          input.isSupplementalTarget?.(fact.filePath, source, target.id) === true,
+        );
+      }
     }
   }
 
@@ -534,7 +675,10 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
       input.graph,
       !formalConstrainedBindings.has(key),
     )) {
-      addTarget(key, target, `binding:${key}`);
+      const additional =
+        input.isSupplementalTarget?.(invoke.filePath, invoke.site.callee, target.id) === true;
+      if (!invoke.supplementalOnly || additional)
+        addTarget(key, target, `binding:${key}`, additional);
     }
   }
 
@@ -568,19 +712,19 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
       case 'alias': {
         const source = bindingKey(fact.filePath, site.source);
         const destination = destinationKey(fact.filePath, site.destination);
-        addWorkItem(() => {
+        addPropagationWorkItem(() => {
           transferTargets(source, destination, context);
           transferAddresses(source, destination, context);
           if (site.kind === 'alias') {
             transferTargets(destination, source, context);
             transferAddresses(destination, source, context);
           }
-        });
+        }, site.source.expressionKind === 'call-result');
         break;
       }
       case 'load': {
         const destination = destinationKey(fact.filePath, site.destination);
-        addWorkItem(() => {
+        addPropagationWorkItem(() => {
           const reached = reachedCells(fact.filePath, site.pointer);
           if (reached.overflow) {
             markTargetOverflow(destination, context);
@@ -595,7 +739,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
         break;
       }
       case 'store': {
-        addWorkItem(() => {
+        addPropagationWorkItem(() => {
           const sourceTargets = operandTargets(fact.filePath, site.source);
           const reached = reachedCells(fact.filePath, site.pointer);
           if (reached.overflow) return;
@@ -609,6 +753,55 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
         });
         break;
       }
+      case 'return': {
+        const resolvedOwner = resolveCallerGraphId(
+          site.source.inScope,
+          input.scopes,
+          input.nodeLookup,
+          site.ownerRange,
+        );
+        const owners = (
+          targetIndexes.byFileAndName.get(`${fact.filePath}\0${site.ownerName}`) ?? []
+        ).filter(
+          (target) =>
+            definitionStartsAt(target.def, site.ownerRange.startLine, site.ownerRange.startCol) ||
+            target.id === resolvedOwner,
+        );
+        if (owners.length === 0) break;
+        addWorkItem(() => {
+          const returned = combinedOperandTargets(fact.filePath, site.source);
+          for (const target of summarySeeds.get(site)?.values() ?? [])
+            returned.targets.set(target.id, target);
+          for (const owner of owners) {
+            const destination = `return:${owner.id}`;
+            if (returned.overflow || returned.targets.size > MAX_CALLABLE_VALUE_TARGETS)
+              markTargetOverflow(destination, context);
+            else
+              for (const target of returned.targets.values())
+                addTarget(destination, target, context);
+          }
+        }, true);
+        break;
+      }
+      case 'result': {
+        if (!hasSupplementalFlow) break;
+        const destination = resultCellKey(fact.filePath, site.callSite);
+        addWorkItem(() => {
+          // Resolve the actual callee value, not a start-only legacy call-id
+          // bucket: factory() and factory()() can share that bucket.
+          const callees = combinedOperandTargets(fact.filePath, site.callee);
+          for (const target of summarySeeds.get(site)?.values() ?? [])
+            callees.targets.set(target.id, target);
+          if (callees.overflow || callees.targets.size > MAX_CALLABLE_VALUE_TARGETS) {
+            markTargetOverflow(destination, context);
+            return;
+          }
+          for (const callee of callees.targets.values()) {
+            transferTargets(`return:${callee.id}`, destination, context);
+          }
+        }, true);
+        break;
+      }
       case 'seed':
       case 'address':
       case 'formal':
@@ -619,8 +812,8 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   }
 
   for (const invoke of invokes) {
-    addWorkItem(() => {
-      const callKey = callableFlowSiteKey(invoke.filePath, invoke.site.callSite);
+    addPropagationWorkItem(() => {
+      const callKey = laneKey(invokeKey(invoke.filePath, invoke.site));
       const targets = operandTargets(invoke.filePath, invoke.site.callee);
       if (targets.overflow || targets.targets.size > MAX_CALLABLE_VALUE_TARGETS) {
         if (!dynamicOverflow.has(callKey)) {
@@ -630,6 +823,8 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
             `invoke:${callKey}`,
             Math.max(targets.targets.size, MAX_CALLABLE_VALUE_TARGETS + 1),
             `site:${callKey}`,
+            MAX_CALLABLE_VALUE_TARGETS,
+            invoke.filePath,
           );
           notify('call', callKey);
         }
@@ -651,102 +846,152 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
         dynamicCallees.set(callKey, expanded);
         notify('call', callKey);
       }
-    });
+    }, invoke.supplementalOnly);
   }
 
   for (const fact of facts) {
     if (fact.site.kind !== 'argument') continue;
     const site = fact.site;
-    addWorkItem(() => {
-      const callKey = callableFlowSiteKey(fact.filePath, site.callSite);
-      const callSignature = callSignaturesBySite.get(callKey);
-      const indexedFormals = (targetId: string): readonly IndexedFormal[] =>
-        narrowIndexedFormals(
-          formalsByGraphId.get(targetId)?.get(site.parameterIndex) ?? [],
-          callSignature,
-        );
-      watch('call', callKey);
-      const targetIds = new Set<string>();
-      for (const id of input.calleeIds.get(fact.filePath)?.get(posKey(site.callSite)) ?? []) {
-        targetIds.add(id);
-      }
-      for (const id of dynamicCallees.get(callKey)?.keys() ?? []) targetIds.add(id);
-      let hasIndexedFormal = [...targetIds].some((id) => indexedFormals(id).length > 0);
-      if (!hasIndexedFormal && site.directCalleeName !== undefined) {
-        for (const target of resolveSeedCandidates(
-          fact.filePath,
-          site.source.inScope,
-          site.directCalleeName,
-          undefined,
-          callSignature,
-          input.scopes,
-          graphTargets,
-          globalBySimpleName,
-          targetIndexes,
-          input.graph,
-        )) {
-          targetIds.add(target.id);
-        }
-        hasIndexedFormal = [...targetIds].some((id) => indexedFormals(id).length > 0);
-      }
-      const history = dynamicTargetHistory.get(callKey);
-      const callOverflow =
-        dynamicOverflow.has(callKey) || targetIds.size > MAX_CALLABLE_VALUE_TARGETS;
-      if (callOverflow) {
-        for (const targetId of history ?? targetIds) {
-          for (const formal of indexedFormals(targetId)) {
-            const formalKey = destinationKey(formal.filePath, formal.site.binding);
-            markTargetOverflow(formalKey, `actual-formal-overflow:${callKey}`);
-            markAddressOverflow(formalKey, `actual-formal-overflow:${callKey}`);
+    addPropagationWorkItem(
+      () => {
+        const callKey = callableFlowSiteKey(fact.filePath, site.callSite);
+        const exactCallKey = resultCellKey(fact.filePath, site.callSite);
+        const resultSite = resultsBySite.get(exactCallKey);
+        const returnedCallee =
+          supplementalWork && resultSite?.callee.expressionKind === 'call-result'
+            ? operandTargets(fact.filePath, resultSite.callee)
+            : undefined;
+        const dispatchKey = laneKey(returnedCallee === undefined ? callKey : exactCallKey);
+        const callSignature =
+          returnedCallee === undefined
+            ? callSignaturesBySite.get(callKey)
+            : { parameterCount: resultSite?.arity };
+        const indexedFormals = (targetId: string): readonly IndexedFormal[] =>
+          narrowIndexedFormals(
+            formalsByGraphId.get(targetId)?.get(site.parameterIndex) ?? [],
+            callSignature,
+          );
+        watch('call', dispatchKey);
+        const targetIds = new Set<string>();
+        const supplementalDispatchIds = new Set<string>();
+        if (returnedCallee !== undefined) {
+          for (const id of returnedCallee.targets.keys()) {
+            targetIds.add(id);
+            supplementalDispatchIds.add(id);
+          }
+        } else {
+          watch('call', callKey);
+          for (const id of input.calleeIds.get(fact.filePath)?.get(posKey(site.callSite)) ?? []) {
+            targetIds.add(id);
+          }
+          for (const id of dynamicCallees.get(callKey)?.keys() ?? []) targetIds.add(id);
+          if (supplementalWork) {
+            for (const id of dynamicCallees.get(dispatchKey)?.keys() ?? []) {
+              if (!targetIds.has(id)) supplementalDispatchIds.add(id);
+              targetIds.add(id);
+            }
           }
         }
-        return;
-      }
-      if (targetIds.size === 0 || !hasIndexedFormal) return;
-
-      const sourceKey = bindingKey(fact.filePath, site.source);
-      const sourceTargets = operandTargets(fact.filePath, site.source);
-      for (const targetId of targetIds) {
-        for (const formal of indexedFormals(targetId)) {
-          const formalKey = destinationKey(formal.filePath, formal.site.binding);
-          const context = `actual-formal:${callKey}:${site.parameterIndex}`;
-          const contextualTargets = new Map(sourceTargets.targets);
-          for (const target of resolveOperandCandidates(
+        let hasIndexedFormal = [...targetIds].some((id) => indexedFormals(id).length > 0);
+        if (!hasIndexedFormal && site.directCalleeName !== undefined) {
+          for (const target of resolveSeedCandidates(
             fact.filePath,
-            site.source,
-            formal.site.expectedSignature,
+            site.source.inScope,
+            site.directCalleeName,
+            undefined,
+            callSignature,
             input.scopes,
             graphTargets,
             globalBySimpleName,
             targetIndexes,
             input.graph,
-            !formalConstrainedBindings.has(sourceKey),
           )) {
-            contextualTargets.set(target.id, target);
+            targetIds.add(target.id);
           }
-          const narrowed = narrowTargetMap(
-            contextualTargets,
-            formal.site.expectedSignature,
-            input.graph,
-          );
-          if (sourceTargets.overflow || narrowed.size > MAX_CALLABLE_VALUE_TARGETS) {
-            markTargetOverflow(formalKey, context);
-          } else {
-            for (const target of narrowed.values()) addTarget(formalKey, target, context);
-          }
-          transferAddresses(sourceKey, formalKey, context);
-          if (site.source.addressOf) addAddress(formalKey, sourceKey, context);
-          if (formal.site.passingMode === 'reference') {
-            transferTargets(formalKey, sourceKey, context);
-            transferAddresses(formalKey, sourceKey, context);
+          hasIndexedFormal = [...targetIds].some((id) => indexedFormals(id).length > 0);
+        }
+        if (site.supplemental === true) {
+          for (const id of targetIds) supplementalDispatchIds.add(id);
+        }
+        if (resultSite !== undefined && input.isSupplementalTarget !== undefined) {
+          for (const id of targetIds) {
+            if (!input.isSupplementalTarget(fact.filePath, resultSite.callee, id)) continue;
+            if (supplementalWork) supplementalDispatchIds.add(id);
+            else targetIds.delete(id);
           }
         }
-      }
-    });
+        const history = dynamicTargetHistory.get(dispatchKey);
+        const callOverflow =
+          returnedCallee?.overflow === true ||
+          dynamicOverflow.has(dispatchKey) ||
+          targetIds.size > MAX_CALLABLE_VALUE_TARGETS;
+        if (callOverflow) {
+          for (const targetId of history ?? targetIds) {
+            for (const formal of indexedFormals(targetId)) {
+              const formalKey = destinationKey(formal.filePath, formal.site.binding);
+              markTargetOverflow(formalKey, `actual-formal-overflow:${callKey}`);
+              markAddressOverflow(formalKey, `actual-formal-overflow:${callKey}`);
+            }
+          }
+          return;
+        }
+        if (targetIds.size === 0 || !hasIndexedFormal) return;
+
+        const sourceKey = bindingKey(fact.filePath, site.source);
+        for (const targetId of targetIds) {
+          const supplementalDispatch = supplementalDispatchIds.has(targetId);
+          const sourceTargets = supplementalDispatch
+            ? combinedOperandTargets(fact.filePath, site.source)
+            : operandTargets(fact.filePath, site.source);
+          for (const formal of indexedFormals(targetId)) {
+            const formalKey = destinationKey(formal.filePath, formal.site.binding);
+            const context = `actual-formal:${callKey}:${site.parameterIndex}`;
+            const contextualTargets = new Map(sourceTargets.targets);
+            for (const target of !supplementalWork ||
+            supplementalDispatch ||
+            input.isSupplementalTarget !== undefined
+              ? resolveOperandCandidates(
+                  fact.filePath,
+                  site.source,
+                  formal.site.expectedSignature,
+                  input.scopes,
+                  graphTargets,
+                  globalBySimpleName,
+                  targetIndexes,
+                  input.graph,
+                  !formalConstrainedBindings.has(sourceKey),
+                )
+              : []) {
+              const additional =
+                input.isSupplementalTarget?.(fact.filePath, site.source, target.id) === true;
+              if (supplementalWork ? !supplementalDispatch && !additional : additional) continue;
+              contextualTargets.set(target.id, target);
+            }
+            const narrowed = narrowTargetMap(
+              contextualTargets,
+              formal.site.expectedSignature,
+              input.graph,
+            );
+            if (sourceTargets.overflow || narrowed.size > MAX_CALLABLE_VALUE_TARGETS) {
+              markTargetOverflow(formalKey, context);
+            } else {
+              for (const target of narrowed.values()) addTarget(formalKey, target, context);
+            }
+            transferAddresses(sourceKey, formalKey, context);
+            if (site.source.addressOf) addAddress(formalKey, sourceKey, context);
+            if (formal.site.passingMode === 'reference') {
+              transferTargets(formalKey, sourceKey, context);
+              transferAddresses(formalKey, sourceKey, context);
+            }
+          }
+        }
+      },
+      site.supplemental === true || site.source.expressionKind === 'call-result',
+    );
   }
 
   let iterations = 0;
-  const workBudget = Math.max(2_048, workItems.length * 128);
+  const workBudget = Math.max(2_048, (workItems.length - supplementalWorkItems.size) * 128);
   let queueHead = 0;
   while (queueHead < queue.length && iterations < workBudget) {
     const id = queue[queueHead++]!;
@@ -770,6 +1015,38 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     );
   }
 
+  // The same dependency worklist has two priorities, not two analyses. Legacy
+  // constraints settle once; supplemental constraints can read those cells but
+  // write only their own lane. A supplemental budget bailout keeps old output.
+  let supplementalIterations = 0;
+  let supplementalHead = 0;
+  const supplementalBudget = Math.max(2_048, supplementalWorkItems.size * 128);
+  if (!workBudgetExceeded) {
+    supplementalWork = true;
+    while (
+      supplementalHead < supplementalQueue.length &&
+      supplementalIterations < supplementalBudget
+    ) {
+      const id = supplementalQueue[supplementalHead++]!;
+      queued.delete(id);
+      activeWorkItem = id;
+      workItems[id]!();
+      activeWorkItem = undefined;
+      supplementalIterations++;
+    }
+    supplementalWork = false;
+  }
+  const supplementalBudgetExceeded = supplementalHead < supplementalQueue.length;
+  if (!workBudgetExceeded && supplementalBudgetExceeded) {
+    warnOverflow(
+      `${supplementalPrefix}work-budget`,
+      supplementalIterations + supplementalQueue.length - supplementalHead,
+      'analysis-work-budget:additional-candidates-unresolved',
+      supplementalBudget,
+    );
+  }
+  iterations += supplementalIterations;
+
   for (const warning of overflowWarnings.values()) input.onWarn?.(warning);
 
   // No partial graph output when a hostile/corrupt fact graph exhausts the
@@ -791,15 +1068,18 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   let resolvedInvokes = 0;
   let ambiguousInvokes = 0;
   const seen = new Set<string>();
-  for (const invoke of invokes) {
-    const key = callableFlowSiteKey(invoke.filePath, invoke.site.callSite);
+  const supplementalInvokes: FileInvoke[] = [];
+  const emitInvoke = (invoke: FileInvoke, supplemental: boolean): void => {
+    const baseKey = invokeKey(invoke.filePath, invoke.site);
+    const key = laneKey(baseKey, supplemental);
     if (dynamicOverflow.has(key)) {
       ambiguousInvokes++;
-      continue;
+      return;
     }
     const targets = dynamicCallees.get(key);
-    if (targets === undefined || targets.size === 0) continue;
-    resolvedInvokes++;
+    if (targets === undefined || targets.size === 0) return;
+    if (!supplemental || !dynamicCallees.get(baseKey)?.size || dynamicOverflow.has(baseKey))
+      resolvedInvokes++;
     const confidence = targets.size === 1 ? 0.8 : 0.7;
     for (const target of targets.values()) {
       if (
@@ -813,13 +1093,23 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
           seen,
           confidence,
           input.collapseByCallerTarget === true,
-          { sink: input.calleeIds, filePath: invoke.filePath },
+          supplemental || invoke.site.callee.expressionKind === 'call-result'
+            ? undefined
+            : { sink: input.calleeIds, filePath: invoke.filePath },
         )
       ) {
         emitted++;
       }
     }
+  };
+  for (const invoke of invokes) {
+    emitInvoke(invoke, false);
+    const key = laneKey(invokeKey(invoke.filePath, invoke.site), true);
+    if (!supplementalBudgetExceeded && (dynamicCallees.has(key) || dynamicOverflow.has(key))) {
+      supplementalInvokes.push(invoke);
+    }
   }
+  for (const invoke of supplementalInvokes) emitInvoke(invoke, true);
 
   return { emitted, resolvedInvokes, ambiguousInvokes, unmatchedInvokes, iterations };
 }
@@ -1285,7 +1575,11 @@ function resolveOperandCandidates(
   // for cross-file `const assigned = importedTarget`) but never through the
   // workspace-wide simple-name fallback. The latter can attach an unrelated
   // same-named function to a parameter or pointer variable.
-  if (operand.expressionKind === undefined || operand.expressionKind === 'anonymous-callable') {
+  if (
+    operand.expressionKind === undefined ||
+    operand.expressionKind === 'anonymous-callable' ||
+    operand.expressionKind === 'call-result'
+  ) {
     return [];
   }
   if (operand.expressionKind === 'binding') {
@@ -1367,6 +1661,7 @@ function canonicalBindingKey(
   scopes: ScopeResolutionIndexes,
   destination = false,
 ): string {
+  if (operand.expressionKind === 'call-result') return resultCellKey(filePath, operand.atRange);
   let position = operand.atRange.startLine > 0 ? operand.atRange : undefined;
   if (destination && position !== undefined) {
     const destinationPosition = position;
@@ -1428,7 +1723,10 @@ function sourceOperand(site: CallableFlowSite): CallableFlowOperand | undefined 
     case 'address':
     case 'store':
     case 'argument':
+    case 'return':
       return site.source;
+    case 'result':
+      return site.callee;
     case 'load':
       return site.pointer;
     default:
